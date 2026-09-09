@@ -205,6 +205,8 @@ const saveDecryptKeyBtn = document.getElementById("saveDecryptKeyBtn");
 const dkNameEl = document.getElementById("dkName");
 const dkAlgorithmEl = document.getElementById("dkAlgorithm");
 const dkValueEl = document.getElementById("dkValue");
+const dkValueLabelEl = document.getElementById("dkValueLabel");
+const dkValueHintEl = document.getElementById("dkValueHint");
 const toggleDkVisibilityBtn = document.getElementById("toggleDkVisibility");
 
 let editingKeyId = null;
@@ -270,7 +272,9 @@ function renderDecryptKeyList() {
 
     const meta = document.createElement("div");
     meta.className = "config-card-url";
-    meta.textContent = `${k.algorithm} · ${"•".repeat(Math.min(k.key.length, 16))}`;
+    meta.textContent = k.algorithm === "HYBRID_RSA_AES" && !k.key
+      ? "RSA + AES · 无备用私钥"
+      : `${k.algorithm} · ${"•".repeat(Math.min((k.key || "").length, 16))}`;
 
     info.append(name, meta);
 
@@ -299,9 +303,19 @@ function openDecryptKeyForm(k = null) {
   dkAlgorithmEl.value = k?.algorithm ?? "SM4";
   dkValueEl.value = k?.key ?? "";
   dkValueEl.type = "password";
+  updateDecryptKeyInput();
   toggleEyeIcon(false);
   decryptKeyFormEl.classList.remove("hidden");
   dkNameEl.focus();
+}
+
+function updateDecryptKeyInput() {
+  const isHybrid = dkAlgorithmEl.value === "HYBRID_RSA_AES";
+  dkValueLabelEl.textContent = isHybrid ? "RSA 私钥（备用解密）" : "密钥（16 位）";
+  dkValueHintEl.textContent = isHybrid
+    ? "自动捕获默认开启，无需配置。此处仅用于补充私钥解密；私钥会保存到本地及导出的设置文件。"
+    : "SM4 / AES 使用固定密钥。";
+  dkValueEl.placeholder = isHybrid ? "粘贴 PEM 格式 RSA 私钥" : "输入 16 位密钥";
 }
 
 function closeDecryptKeyForm() {
@@ -314,7 +328,7 @@ function saveDecryptKey() {
   const algorithm = dkAlgorithmEl.value;
   const key = dkValueEl.value.trim();
 
-  if (!key) { showToast("请输入密钥"); dkValueEl.focus(); return; }
+  if (!key) { showToast("请输入备用解密密钥；自动捕获无需添加配置"); dkValueEl.focus(); return; }
 
   const keys = getDecryptKeys();
 
@@ -356,6 +370,7 @@ toggleDkVisibilityBtn.addEventListener("click", () => {
 addDecryptKeyBtn.addEventListener("click", () => openDecryptKeyForm());
 cancelDecryptKeyBtn.addEventListener("click", closeDecryptKeyForm);
 saveDecryptKeyBtn.addEventListener("click", saveDecryptKey);
+dkAlgorithmEl.addEventListener("change", updateDecryptKeyInput);
 
 renderDecryptKeyList();
 
@@ -442,9 +457,11 @@ function normalizeDecryptKey(raw) {
   if (!raw || typeof raw !== "object") return null;
 
   const key = String(raw.key ?? "").trim();
-  if (!key) return null;
 
-  const algorithm = raw.algorithm === "AES" ? "AES" : "SM4";
+  const algorithm = ["SM4", "AES", "HYBRID_RSA_AES"].includes(raw.algorithm)
+    ? raw.algorithm
+    : "SM4";
+  if (!key && algorithm !== "HYBRID_RSA_AES") return null;
 
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : uid(),

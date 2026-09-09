@@ -25,6 +25,82 @@ const CONTENT_FETCH_TIMEOUT_MS = 10000;
 // URL path prefixes to capture — empty means capture all JSON requests.
 // Synced from panel via "sync-config" message.
 let urlPrefixes = [];
+let pageCaptureEnabled = false;
+let captureHeartbeat = 0;
+let autoCaptureWanted = true;
+let captureRetry = 0;
+let captureRevision = 0;
+let captureConnecting = false;
+
+async function callPageCapture(command, input) {
+  const target = { tabId: chrome.devtools.inspectedWindow.tabId };
+  const options = {
+    target,
+    world: "MAIN",
+    func: pageCaptureCommand,
+    args: [command, input || {}],
+  };
+  let results = await chrome.scripting.executeScript(options);
+  if (command === "start" && results[0]?.result?.needsCrypto) {
+    await chrome.scripting.executeScript({ target, world: "MAIN", files: ["lib/page-crypto.js"] });
+    results = await chrome.scripting.executeScript(options);
+  }
+  return results[0]?.result;
+}
+
+async function connectPageCapture() {
+  if (!autoCaptureWanted || captureConnecting) return;
+  captureConnecting = true;
+  const revision = captureRevision;
+  try {
+    const result = await callPageCapture("start");
+    if (revision !== captureRevision) {
+      if (!autoCaptureWanted) await callPageCapture("stop");
+      return;
+    }
+    pageCaptureEnabled = !!result?.enabled;
+    clearInterval(captureHeartbeat);
+    if (pageCaptureEnabled) {
+      captureHeartbeat = setInterval(() => {
+        callPageCapture("heartbeat").then((status) => {
+          if (!status?.enabled) resetPageCapture();
+        }).catch(() => resetPageCapture());
+      }, 30000);
+    }
+    notifyPanels({ type: "page-capture-status", enabled: pageCaptureEnabled, waiting: !pageCaptureEnabled, error: result?.error });
+  } catch (error) {
+    if (revision === captureRevision) {
+      pageCaptureEnabled = false;
+      notifyPanels({ type: "page-capture-status", enabled: false, waiting: true, error: error.message });
+    }
+  } finally {
+    captureConnecting = false;
+    if (autoCaptureWanted && !pageCaptureEnabled) {
+      clearTimeout(captureRetry);
+      captureRetry = setTimeout(connectPageCapture, 2000);
+    }
+  }
+}
+
+function resetPageCapture() {
+  captureRevision += 1;
+  clearTimeout(captureRetry);
+  clearInterval(captureHeartbeat);
+  pageCaptureEnabled = false;
+  notifyPanels({ type: "page-capture-status", enabled: false, waiting: autoCaptureWanted });
+  if (autoCaptureWanted) captureRetry = setTimeout(connectPageCapture, 100);
+}
+
+chrome.devtools.network.onNavigated?.addListener(resetPageCapture);
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    autoCaptureWanted = false;
+    resetPageCapture();
+    void callPageCapture("stop").catch(() => {});
+  });
+  void connectPageCapture();
+}
 
 chrome.devtools.network.onRequestFinished.addListener((request) => {
   if (!isFetchRequest(request)) {
@@ -90,12 +166,14 @@ chrome.runtime.onConnect.addListener((port) => {
   port.postMessage({
     type: "init-requests",
     requests,
+    pageCaptureEnabled,
   });
 
   port.onMessage.addListener((message) => {
     if (message.type === "clear-requests") {
       requests.length = 0;
       harEntries.clear();
+      if (pageCaptureEnabled) callPageCapture("clear").catch(() => {});
 
       notifyPanels({
         type: "requests-cleared",
@@ -107,6 +185,7 @@ chrome.runtime.onConnect.addListener((port) => {
     }
 
     if (message.type === "request-content") {
+      if (pageCaptureEnabled) void sendRequestPlaintext(port, message.id);
       sendContent(port, message.id);
     }
   });
@@ -176,7 +255,7 @@ function sendContent(port, id) {
   );
 
   try {
-    entry.getContent((content, encoding) => {
+    entry.getContent(async (content, encoding) => {
       if (content == null) {
         settle({ ok: false, reason: "gone" });
         return;
@@ -187,14 +266,39 @@ function sendContent(port, id) {
         return;
       }
 
+      let plaintext = null;
+      if (pageCaptureEnabled && !encoding) {
+        try {
+          plaintext = await callPageCapture("read", {
+            requestBody: record.requestBody,
+            responseBody: content,
+          });
+        } catch {
+          /* Keep the existing private-key and fixed-key paths available. */
+        }
+      }
       settle({
         ok: true,
         content,
         encoding: encoding || "",
+        plaintext,
       });
     });
   } catch {
     settle({ ok: false, reason: "gone" });
+  }
+}
+
+async function sendRequestPlaintext(port, id) {
+  const record = requests.find((item) => item.id === id);
+  if (!record) return;
+  try {
+    const plaintext = await callPageCapture("read", { requestBody: record.requestBody });
+    if (pageCaptureEnabled && plaintext) {
+      postToPort(port, { type: "request-plaintext", id, plaintext });
+    }
+  } catch {
+    /* Response retrieval and configured key decryption continue independently. */
   }
 }
 

@@ -85,6 +85,7 @@
             <button id="tabResponse" class="viewer-tab is-active">Response</button>
             <button id="tabRequest" class="viewer-tab">Request</button>
           </div>
+          <div id="pageCaptureStatus" class="page-capture-status" role="status"></div>
 
           <div id="jsonViewer" class="json-viewer">
             <div class="empty">请先从左侧选择一个 JSON 请求</div>
@@ -97,9 +98,12 @@
       <div id="toast" class="toast hidden"></div>
     </div>
 
-    <!-- lib/crypto-js.js + lib/sm4.js (~200 KB) are loaded lazily by panel.js,
-         only when field decryption is switched on. See ensureCryptoLoaded(). -->
+    <!-- Crypto dependencies load with the panel so encrypted requests can be
+         rendered immediately after users enable decryption. -->
     <script src="config.js"></script>
+    <script src="lib/crypto-js.js"></script>
+    <script src="lib/sm4.js"></script>
+    <script src="lib/jsencrypt.js"></script>
     <script src="decrypt.js"></script>
     <script src="updater.js"></script>
     <script src="panel.js"></script>

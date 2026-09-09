@@ -1,8 +1,8 @@
-// Decryption helper — depends on CryptoJS (lib/crypto-js.js) and sm4 (lib/sm4.js).
+// Decryption helper — depends on CryptoJS, sm4 and JSEncrypt.
 const DECRYPTOR = {
   decrypt(base64Str, algorithm, key) {
     if (!base64Str || !key) return null;
-    // The crypto libs are loaded lazily; bail out if they aren't in yet.
+    // Keep failures safe if a required crypto dependency was not loaded.
     if (typeof CryptoJS === "undefined" || typeof sm4 === "undefined") {
       return null;
     }
@@ -13,6 +13,29 @@ const DECRYPTOR = {
       return null;
     }
     return null;
+  },
+
+  /**
+   * Mirrors @zs/admin-request's hybrid response path. The AES key is generated
+   * for one request, Base64 encoded, and sent as RSA-encrypted encryptKey.
+   */
+  decryptHybrid(encryptData, encryptKey, privateKey) {
+    if (!encryptData || !encryptKey || !privateKey) return null;
+    if (typeof CryptoJS === "undefined" || typeof JSEncrypt === "undefined") {
+      return null;
+    }
+
+    try {
+      const rsa = new JSEncrypt();
+      rsa.setPrivateKey(privateKey);
+      const aesKey = rsa.decrypt(encryptKey);
+      if (!aesKey) return null;
+
+      const decrypted = this._aesDecrypt(encryptData, aesKey);
+      return decrypted ? { aesKey, decrypted } : null;
+    } catch {
+      return null;
+    }
   },
 
   _stringToHex(str) {

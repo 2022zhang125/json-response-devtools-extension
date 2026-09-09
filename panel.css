@@ -871,3 +871,11 @@ body.is-resizing .resize-handle::before {
   user-select: none;
   -webkit-user-select: none;
 }
+
+.page-capture-status {
+  padding: 4px 12px;
+  font-size: 12px;
+  color: #6e7781;
+  overflow-wrap: anywhere;
+}
+.page-capture-status:empty { display: none; }

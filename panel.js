@@ -15,6 +15,9 @@ const prevBtn = document.getElementById("prevBtn");
 const nextBtn = document.getElementById("nextBtn");
 const toastEl = document.getElementById("toast");
 const contextBannerEl = document.getElementById("contextBanner");
+const pageCaptureStatusEl = document.getElementById("pageCaptureStatus");
+let pageCaptureEnabled = false;
+let activePagePlaintext = null;
 
 const searchCaseSensitiveBtn = document.getElementById("searchCaseSensitiveBtn");
 const searchWholeWordBtn = document.getElementById("searchWholeWordBtn");
@@ -82,7 +85,9 @@ setupUpdateCheck();
 window.addEventListener("storage", (event) => {
   if (
     event.key === CONFIG.STORAGE_KEYS.SWAGGER_CONFIGS ||
-    event.key === CONFIG.STORAGE_KEYS.API_PREFIX_STRIP
+    event.key === CONFIG.STORAGE_KEYS.API_PREFIX_STRIP ||
+    event.key === CONFIG.STORAGE_KEYS.DECRYPT_ENABLED ||
+    event.key === CONFIG.STORAGE_KEYS.DECRYPT_CONFIGS
   ) {
     syncConfigToDevtools();
   }
@@ -181,22 +186,49 @@ function postToDevtools(message) {
   withContext(() => port?.postMessage(message));
 }
 
+function updatePageCaptureStatus(enabled, error, waiting = false) {
+  const changed = pageCaptureEnabled !== enabled;
+  pageCaptureEnabled = enabled;
+  pageCaptureStatusEl.textContent = error || (enabled
+    ? "RSA + AES 自动捕获已连接，无需配置密钥。"
+    : waiting ? "正在等待开发页面的加密模块，加载后将自动连接。" : "");
+  if (!enabled) {
+    activePagePlaintext = null;
+  }
+  if (changed && activeRequest) loadRequestContent(activeRequest);
+}
+
 port?.onMessage.addListener((message) => {
   if (message.type === "init-requests") {
+    updatePageCaptureStatus(!!message.pageCaptureEnabled);
     requests.length = 0;
     requests.push(...message.requests.slice(-MAX_REQUESTS));
     syncConfigToDevtools();
     renderRequestList();
 
-    if (requests.length > 0) {
-      warmCryptoOnFirstUse();
-    }
+    return;
+  }
 
+  if (message.type === "page-capture-status") {
+    updatePageCaptureStatus(!!message.enabled, message.error, message.waiting);
     return;
   }
 
   if (message.type === "request-added") {
     addRequest(message.request);
+    return;
+  }
+
+  if (message.type === "request-plaintext") {
+    if (pageCaptureEnabled && activeRequest?.id === message.id && message.plaintext) {
+      activePagePlaintext = {
+        ...(activePagePlaintext?.id === message.id ? activePagePlaintext : {}),
+        ...message.plaintext,
+        id: message.id,
+      };
+      renderRequestViewer(activeRequest);
+      refreshSearchMatches(false);
+    }
     return;
   }
 
@@ -210,7 +242,16 @@ port?.onMessage.addListener((message) => {
     }
 
     if (message.ok) {
+      if (pageCaptureEnabled && message.plaintext) {
+        activePagePlaintext = { id: record.id, ...message.plaintext };
+      }
+      renderRequestViewer(record);
       renderResponseBody(record, message.content);
+      if (pageCaptureEnabled) {
+        pageCaptureStatusEl.textContent = activePagePlaintext
+          ? "已匹配本次请求的页面明文。"
+          : "本次请求未捕获明文：连接前或超出缓存限制的记录仍显示原始内容，可重新发起请求。";
+      }
     } else if (message.reason === "oversized") {
       showViewerMessage("响应体过大，已跳过捕获（> 5 MB）。");
     } else {
@@ -372,7 +413,6 @@ function renderRequestList() {
 // Incremental append — a new request only ever adds one row, so there is no
 // reason to walk and rebuild the whole list.
 function addRequest(request) {
-  warmCryptoOnFirstUse();
   requests.push(request);
 
   const item = buildRequestItem(request);
@@ -467,6 +507,7 @@ function buildRequestItem(request) {
 // Records contain metadata only. Each selection asks DevTools for the body and
 // neither side retains the returned response text for later selections.
 function loadRequestContent(request) {
+  activePagePlaintext = null;
   renderRequestViewer(request);
 
   if (request.oversized) {
@@ -538,29 +579,7 @@ function renderResponseBody(request, text) {
 
   activeJsonData = parsed;
 
-  // Decryption pulls in ~200 KB of crypto libs. If they aren't in memory yet,
-  // paint the raw JSON first so the panel stays responsive, then re-render once
-  // they land.
-  if (isDecryptWanted() && !isCryptoReady()) {
-    activeProcessedData = parsed;
-    renderJson(parsed);
-    refreshSearchMatches(false);
-
-    ensureCryptoLoaded().then((ready) => {
-      if (!ready || activeRequest !== request) {
-        return;
-      }
-
-      activeProcessedData = tryDecryptFields(parsed);
-      renderJson(activeProcessedData);
-      renderRequestViewer(request);
-      refreshSearchMatches(false);
-    });
-
-    return;
-  }
-
-  activeProcessedData = tryDecryptFields(parsed);
+  activeProcessedData = tryDecryptFields(parsed, request);
   renderJson(activeProcessedData);
   refreshSearchMatches(false);
 }
@@ -1659,80 +1678,12 @@ function getAllPrefixList() {
   return list;
 }
 
-// ── Lazy crypto loading ───────────────────────────────────────────────────────
-// lib/crypto-js.js + lib/sm4.js are ~200 KB of script that used to be parsed on
-// every DevTools panel open, even for users who never enable decryption. They
-// are now fetched on first actual use.
-
-let cryptoLoadPromise = null;
-
-function isCryptoReady() {
-  return typeof CryptoJS !== "undefined" && typeof sm4 !== "undefined";
-}
-
 // True when the user has decryption turned on AND has at least one key set up.
 function isDecryptWanted() {
   return (
     localStorage.getItem(CONFIG.STORAGE_KEYS.DECRYPT_ENABLED) === "true" &&
     getDecryptKeys().length > 0
   );
-}
-
-function ensureCryptoLoaded() {
-  if (isCryptoReady()) {
-    return Promise.resolve(true);
-  }
-
-  if (!cryptoLoadPromise) {
-    cryptoLoadPromise = Promise.all([
-      loadScriptOnce("lib/crypto-js.js"),
-      loadScriptOnce("lib/sm4.js"),
-    ])
-      .then(() => isCryptoReady())
-      .catch(() => false);
-  }
-
-  return cryptoLoadPromise;
-}
-
-function loadScriptOnce(src) {
-  return new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = src;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`Failed to load ${src}`));
-    document.head.appendChild(script);
-  });
-}
-
-// If decryption is already configured, warm the libs while the panel is idle so
-// the first selected request doesn't flash undecrypted content.
-//
-// Deliberately NOT run at panel load: DevTools restores the last-used panel on
-// open, so warming at init scheduled a 200 KB parse against the 2 s idle timeout
-// — landing squarely in DevTools startup. Waiting for the first captured request
-// means it only happens once the panel is actually in use.
-let cryptoWarmed = false;
-
-function warmCryptoOnFirstUse() {
-  if (cryptoWarmed) {
-    return;
-  }
-
-  cryptoWarmed = true;
-  warmCryptoIfNeeded();
-}
-
-function warmCryptoIfNeeded() {
-  if (!isDecryptWanted() || isCryptoReady()) {
-    return;
-  }
-
-  if (typeof window.requestIdleCallback === "function") {
-    window.requestIdleCallback(() => ensureCryptoLoaded(), { timeout: 2000 });
-  } else {
-    window.setTimeout(() => ensureCryptoLoaded(), 0);
-  }
 }
 
 // ── Update check ──────────────────────────────────────────────────────────────
@@ -1765,12 +1716,19 @@ function setupUpdateCheck() {
 
 // ── Decrypt helpers ───────────────────────────────────────────────────────────
 
-function tryDecryptFields(data) {
+function tryDecryptFields(data, request) {
   if (!data || typeof data !== "object") return data;
 
-  if (!isDecryptWanted() || !isCryptoReady()) return data;
+  if (activePagePlaintext && activePagePlaintext.id === request?.id && typeof activePagePlaintext.responseText === "string") {
+    return withDecryptedData(data, activePagePlaintext.responseText);
+  }
+
+  if (!isDecryptWanted()) return data;
 
   const keys = getDecryptKeys();
+
+  const hybridResponse = decryptHybridResponse(data, request?.requestBody, keys);
+  if (hybridResponse) return hybridResponse;
 
   const fieldRaw =
     localStorage.getItem(CONFIG.STORAGE_KEYS.DECRYPT_FIELD) || "data";
@@ -1782,6 +1740,28 @@ function tryDecryptFields(data) {
   if (fields.length === 0) return data;
 
   return decryptObjectFields(data, fields, keys);
+}
+
+/**
+ * Reproduce @zs/admin-request's dataType:10 response handling using the
+ * encryptKey captured from the same request. A public key cannot recover the
+ * per-request AES key, so only configured RSA private keys are attempted.
+ */
+function decryptHybridResponse(response, requestBody, keys) {
+  if (response?.dataType !== 10 || typeof response.data !== "string") return null;
+
+  const request = parseJsonObject(requestBody);
+  if (!request?.encryptKey) return null;
+
+  for (const keyConfig of keys) {
+    if (keyConfig.algorithm !== "HYBRID_RSA_AES") continue;
+    const result = DECRYPTOR.decryptHybrid(response.data, request.encryptKey, keyConfig.key);
+    if (!result) continue;
+
+    return withDecryptedData(response, result.decrypted);
+  }
+
+  return null;
 }
 
 function decryptObjectFields(obj, fields, keys) {
@@ -1822,7 +1802,7 @@ function getDecryptKeys() {
   const stored = localStorage.getItem(CONFIG.STORAGE_KEYS.DECRYPT_CONFIGS);
   if (stored) {
     try {
-      return JSON.parse(stored).filter((k) => k.key && k.algorithm);
+      return JSON.parse(stored).filter((k) => k.algorithm && (k.key || k.algorithm === "HYBRID_RSA_AES"));
     } catch {}
   }
   // Legacy fallback
@@ -1838,9 +1818,57 @@ function getDecryptKeys() {
 function tryDecryptPayload(data) {
   if (!data || typeof data !== "object") return data;
 
-  if (!isDecryptWanted() || !isCryptoReady()) return data;
+  if (activePagePlaintext && activePagePlaintext.id === activeRequest?.id && typeof activePagePlaintext.requestText === "string") {
+    return withDecryptedData(data, activePagePlaintext.requestText, true);
+  }
+
+  if (!isDecryptWanted()) return data;
+
+  const hybridPayload = decryptHybridPayload(data, getDecryptKeys());
+  if (hybridPayload) return hybridPayload;
 
   return decryptAllStringFields(data, getDecryptKeys());
+}
+
+function decryptHybridPayload(payload, keys) {
+  if (typeof payload.encryptData !== "string" || typeof payload.encryptKey !== "string") {
+    return null;
+  }
+
+  for (const keyConfig of keys) {
+    if (keyConfig.algorithm !== "HYBRID_RSA_AES") continue;
+    const result = DECRYPTOR.decryptHybrid(payload.encryptData, payload.encryptKey, keyConfig.key);
+    if (!result) continue;
+
+    return withDecryptedData(payload, result.decrypted, true);
+  }
+
+  return null;
+}
+
+function withDecryptedData(envelope, plaintext, isRequest = false) {
+  const result = { ...envelope, data: parseDecryptedValue(plaintext) };
+  delete result.encryptData;
+  if (isRequest) delete result.encryptKey;
+  return result;
+}
+
+function parseJsonObject(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseDecryptedValue(value) {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
 }
 
 function decryptAllStringFields(obj, keys) {

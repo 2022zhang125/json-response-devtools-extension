@@ -72,11 +72,33 @@
 - ⚠️ 该文件包含**解密密钥明文**，请通过可信渠道传输，勿公开分享
 
 ### 响应与请求解密
-- 支持 SM4（国密）和 AES-128 ECB 两种算法
+- 支持 SM4（国密）、AES-128 ECB 和 RSA + AES 混合加密
 - **响应**：解密目标字段名匹配的值（默认 `data`，可配置多个），避免误解密
 - **请求 Payload**：自动尝试解密所有字符串值（如 `encryptData` 等任意字段名）
 - 支持配置多个密钥，解密时依次尝试，方便多项目一次配置随意切换
 - 解密字段以 🔓 标识；搜索、`Ctrl+A` 复制均作用于解密后内容
+
+混合加密与 `@zs/admin-request` 一致：请求体包含 `{ encryptData, encryptKey }`，其中
+`encryptKey` 是经 RSA 加密的本次随机 AES 密钥。有两种查看明文的方式：
+
+1. **页面默认自动解密（零配置）**：打开 DevTools 即自动连接页面，刷新页面后自动重连。
+   无需启用开关、选择算法、添加配置或填写公钥/私钥，也不依赖业务项目中的 Console 日志或桥接代码。
+   Request 和 Response 同步显示明文；请求明文单独读取，不依赖响应体加载成功。
+2. **RSA 私钥解密（可选）**：填写匹配的 RSA 私钥后，可解开请求里的 `encryptKey`，
+   在页面模块不可访问时仍能解密网络记录。RSA 公钥不能代替私钥。
+
+自动捕获优先接入页面暴露的 `window.CryptoJS` 或 Vite 开发页面的同源 `crypto-js.js` 模块。
+对于当前 SCRM 生产构建中封装在 bundle 内的 CryptoJS，自动改为观察 `crypto.getRandomValues`：
+根据 CryptoJS 生成 16 字节随机数的调用方式恢复候选密钥，并通过请求明文的 JSON 格式和 PKCS7 填充校验匹配当次密钥。
+随机数原样返回，不改变页面的加密结果。插件按需加载独立的 `lib/page-crypto.js` 解密，
+不会覆盖页面的 `window.CryptoJS`，也不依赖 Chrome 不支持的原生 192 位 AES。
+该模式适配 `@zs/admin-request` 的「16 字节随机数 → Base64 字符串 → UTF-8 AES 密钥」及 AES-ECB/Pkcs7 协议，
+不保证适用于其他密钥生成方式。通过请求的 `encryptData` 匹配密钥，再解密对应的 `dataType: 10` 响应。
+首次连接前已发出的请求需要重新发起；清空记录也会清空捕获缓存。
+缓存仅保存在被检查页面的内存中，最多 300 条 / 约 8 MB，另保留最多 300 组随机密钥候选，单条约 2 MB，有效读取期 5 分钟；
+关闭 DevTools 后停止，异常断开最多 90 秒后自动清理。临时 AES 密钥不发送到扩展面板、不写入设置或导出文件。
+解密成功后，Response 和 Request 的展示、搜索及复制内容都移除 `encryptData`，Request 还会移除 `encryptKey`，明文显示在 `data` 下。
+解密失败时保留原始内容；原始网络记录不变。
 
 ---
 
@@ -101,7 +123,7 @@
 
 - **导出**：将 Swagger 配置、点击跳转开关、解密开关、目标字段、密钥列表打包为 JSON 文件下载。
 - **导入**：选择导出的 JSON 文件，以**合并**模式写入——按配置 id 与业务身份（Swagger 按 `服务器地址 + 页面路径`，密钥按 `算法 + 密钥`）去重，命中则更新、未命中才追加，重复导入不会产生副本。
-- 导入时对字段做白名单收敛与类型校验，`服务器地址` 或 `密钥` 为空的条目会被丢弃。
+- 导入时对字段做白名单收敛与类型校验，服务器地址为空、固定密钥为空的条目会被丢弃；兼容旧版空密钥的混合加密配置。
 
 > ⚠️ 导出文件包含解密密钥明文，请勿公开分享。
 
@@ -118,15 +140,17 @@
 
 配置了 API 路径前缀后，DevTools 面板只会捕获路径匹配的请求，自动过滤掉第三方 CDN、统计、地图等无关请求。未配置时捕获全部 JSON 请求。
 
-### 响应解密
+### 备用密钥解密
 
 | 字段 | 说明 |
 |------|------|
-| 启用解密 | 全局开关，同时控制响应和请求 Payload 解密 |
+| 启用解密 | 控制配置密钥的备用解密；不影响默认自动捕获 |
 | 目标字段名 | 响应需要解密的字段名，多个用英文逗号分隔，默认 `data` |
-| 密钥列表 | 每条含名称、算法（SM4 / AES-128）、密钥；解密时依次尝试 |
+| 备用解密配置 | 默认自动捕获无需配置。只有需要固定密钥或私钥补充解密时才填写 |
 
 > 配置保存后立即生效，DevTools 面板无需刷新。
+>
+> ⚠️ RSA 私钥与固定解密密钥都会明文保存在扩展本地配置及导出的设置文件中；仅应在可信的开发环境中使用，且勿公开分享。
 
 ---
 
@@ -198,7 +222,9 @@ $zip.Dispose()
 ├── panel.html             # JSON 查看器面板页面（含 Response/Request Tab）
 ├── panel.js               # 面板逻辑（树形渲染、搜索、Swagger 跳转、解密）
 ├── panel.css              # 面板样式
-├── decrypt.js             # SM4 / AES 解密封装
+├── decrypt.js             # SM4 / AES / RSA+AES 混合解密封装
+├── page-capture.js        # 页面内 AES 捕获；打开 DevTools 后默认自动接入
+├── scripts/build-page-crypto.js # 从现有 CryptoJS 生成独立的页面解密 bundle
 ├── options.html           # 设置页面
 ├── options.js             # 设置页逻辑（Swagger 多配置、解密多密钥管理）
 ├── options.css            # 设置页样式
@@ -207,8 +233,10 @@ $zip.Dispose()
 ├── settings-file.js       # 设置文件绑定（File System Access + IndexedDB 句柄持久化）
 ├── icons/                 # 各尺寸图标（16/32/48/128；512 为源图，仅用于重新生成）
 └── lib/
-    ├── crypto-js.js       # CryptoJS（AES 加解密，按需懒加载）
-    └── sm4.js             # sm-crypto SM4（国密加解密，按需懒加载）
+    ├── crypto-js.js       # CryptoJS（AES 加解密）
+    ├── page-crypto.js     # 生产页面捕获的独立 CryptoJS，仅按需注入
+    ├── sm4.js             # sm-crypto SM4（国密加解密）
+    └── jsencrypt.js       # JSEncrypt（RSA 私钥解密）
 ```
 
 ## 性能说明
@@ -218,8 +246,8 @@ $zip.Dispose()
 - **`swagger-content.js` 不是常驻内容脚本。** 它只在面板打开 Swagger 标签页后，由
   `panel.js` 通过 `chrome.scripting.executeScript` 注入到那一个标签页。若把它重新写回
   `manifest.json` 的 `content_scripts`，每次页面导航都会多一次脚本拉取与解析。
-- **`lib/crypto-js.js` + `lib/sm4.js`（约 200 KB）由 `panel.js` 懒加载**，只在解密开关
-  打开且配置了密钥时才请求，不要在 `panel.html` 里用 `<script>` 直接引入。
+- **解密依赖由 `panel.html` 直接加载。** 这是为了在选中混合加密请求时，立即用 RSA 私钥解开
+  `encryptKey` 并还原本次请求的 AES 密钥；私钥会保存到扩展本地配置和导出的设置文件，务必妥善保管。
 - **图标必须使用 `icons/` 下对应尺寸的文件。** 早期版本在 16/48/128 三个位置都填了同一张
   1024×1024（1.3 MB）大图，浏览器启动时要反复解码。
 - **请求历史有上限**：`devtools.js` 与 `panel.js` 各自的 `MAX_REQUESTS`（300）必须保持一致，

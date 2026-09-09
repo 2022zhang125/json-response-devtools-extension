@@ -94,7 +94,8 @@
 
         <!-- ── 响应解密 ─────────────────────────────────────────────────── -->
         <section class="settings-section">
-          <h2 class="section-title">响应解密</h2>
+          <h2 class="section-title">备用密钥解密</h2>
+          <p class="setting-desc">RSA + AES 请求和响应默认自动捕获并解密，无需任何配置。以下仅用于固定密钥或私钥备用解密。</p>
 
           <!-- Enable toggle -->
           <div class="setting-item">
@@ -128,9 +129,9 @@
             <!-- Key list -->
             <div class="setting-item">
               <div class="setting-row setting-row--between" style="margin-bottom:8px">
-                <span class="setting-label">密钥列表</span>
+                <span class="setting-label">解密配置</span>
                 <button id="addDecryptKeyBtn" class="add-config-button add-config-button--sm">
-                  + 添加密钥
+                  + 添加配置
                 </button>
               </div>
               <p class="setting-desc">
@@ -150,17 +151,18 @@
                     <select id="dkAlgorithm" class="setting-select">
                       <option value="SM4">SM4（国密）</option>
                       <option value="AES">AES-128 ECB</option>
+                  <option value="HYBRID_RSA_AES">RSA + AES（私钥备用解密）</option>
                     </select>
                   </div>
                   <div class="form-field form-field--full">
-                    <label class="form-label" for="dkValue">密钥（16 位）</label>
+                    <label id="dkValueLabel" class="form-label" for="dkValue">密钥（16 位）</label>
+                    <p id="dkValueHint" class="setting-desc">SM4 / AES 使用固定密钥。</p>
                     <div class="password-field">
                       <input
                         id="dkValue"
                         class="setting-input"
                         type="password"
                         placeholder="输入 16 位密钥"
-                        maxlength="32"
                         autocomplete="off"
                       />
                       <button type="button" id="toggleDkVisibility" class="eye-button" title="显示/隐藏密钥">
