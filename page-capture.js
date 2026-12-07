@@ -1,10 +1,12 @@
 /* Runs entirely in the inspected page's MAIN world; no extension closures. */
 async function pageCaptureCommand(command, input = {}) {
   const slot = "__JSON_RESPONSE_AES_CAPTURE_V1__";
+  const captureVersion = 2;
   const maxBytes = 8 * 1024 * 1024;
   const maxItemBytes = 2 * 1024 * 1024;
   let state = window[slot];
-  const decoder = window.__JSON_RESPONSE_PRIVATE_CRYPTO__;
+  // 已发现的页面模块也可解密随机密钥兜底，避免依赖额外的全局 CryptoJS。
+  const decoder = window.__JSON_RESPONSE_PRIVATE_CRYPTO__ || state?.decoder;
 
   if (command === "stop") {
     state?.stop();
@@ -70,11 +72,23 @@ async function pageCaptureCommand(command, input = {}) {
     try {
       const response = JSON.parse(input.responseBody);
       if (response?.dataType === 10 && typeof response.data === "string") {
-        const plain = entry.decrypt.call(entry.crypto.AES,
-          { ciphertext: entry.crypto.enc.Base64.parse(response.data) },
+        // 分组长度和每个填充字节均需合法，避免损坏密文被误报为成功。
+        const ciphertext = entry.crypto.enc.Base64.parse(response.data);
+        if (!ciphertext.sigBytes || ciphertext.sigBytes % 16) return result;
+        const words = entry.decrypt.call(entry.crypto.AES,
+          { ciphertext },
           entry.key,
-          { mode: entry.crypto.mode.ECB, padding: entry.crypto.pad.Pkcs7 },
-        ).toString(entry.crypto.enc.Utf8);
+          { mode: entry.crypto.mode.ECB, padding: entry.crypto.pad.NoPadding },
+        );
+        const byteAt = (i) => (words.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 255;
+        const padding = byteAt(words.sigBytes - 1);
+        if (!padding || padding > 16) return result;
+        for (let i = words.sigBytes - padding; i < words.sigBytes; i++) {
+          if (byteAt(i) !== padding) return result;
+        }
+        words.sigBytes -= padding;
+        words.clamp();
+        const plain = words.toString(entry.crypto.enc.Utf8);
         if (plain.length * 2 <= maxItemBytes) result.responseText = plain;
       }
     } catch {
@@ -87,9 +101,11 @@ async function pageCaptureCommand(command, input = {}) {
     return { enabled: !!state?.enabled };
   }
   if (command !== "start") return null;
+  // 扩展重新加载不一定刷新业务页面，旧版会话必须先解除挂接再升级。
+  if (state?.enabled && state.version !== captureVersion) state.stop();
   if (state?.enabled) {
     state.touch();
-    return { enabled: true, modules: state.hooks.length, mode: state.randomHook ? "native-random" : "crypto-module" };
+    return { enabled: true, modules: state.hooks.length, mode: state.randomHook ? (state.hooks.length ? "crypto-module+native-random" : "native-random") : "crypto-module" };
   }
 
   const candidates = new Set();
@@ -116,7 +132,8 @@ async function pageCaptureCommand(command, input = {}) {
   if (!candidates.size && !decoder?.AES) return { enabled: false, needsCrypto: true };
 
   state = {
-    enabled: true, records: new Map(), hooks: [], keys: [], bytes: 0, timer: 0, epoch: 0,
+    version: captureVersion, enabled: true, records: new Map(), hooks: [], keys: [], bytes: 0, timer: 0, epoch: 0,
+    decoder: decoder || candidates.values().next().value,
     put(ciphertext, entry) {
       if (entry.bytes > maxItemBytes) return;
       const old = this.records.get(ciphertext);
@@ -170,7 +187,8 @@ async function pageCaptureCommand(command, input = {}) {
     crypto.AES.encrypt = wrapper;
     state.hooks.push({ crypto, original, wrapper });
   }
-  if (!candidates.size && nativeAvailable) {
+  // 页面可能存在多个版本或延迟加载的 CryptoJS，挂接已知模块后仍保留随机密钥捕获。
+  if (nativeAvailable) {
     const original = crypto.getRandomValues;
     let words = [];
     let resetQueued = false;
@@ -199,7 +217,7 @@ async function pageCaptureCommand(command, input = {}) {
     state.randomHook = { original, wrapper };
   }
   state.touch();
-  return { enabled: true, modules: state.hooks.length, mode: state.randomHook ? "native-random" : "crypto-module" };
+  return { enabled: true, modules: state.hooks.length, mode: state.randomHook ? (state.hooks.length ? "crypto-module+native-random" : "native-random") : "crypto-module" };
 }
 
 if (typeof module !== "undefined") module.exports = { pageCaptureCommand };

@@ -1,7 +1,10 @@
 <!doctype html>
-<html>
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>JSON Viewer</title>
     <link rel="stylesheet" href="panel.css" />
   </head>
   <body>
@@ -12,32 +15,40 @@
         扩展已重新加载，当前面板已失效 —— 请关闭并重新打开 DevTools（F12）后继续使用。
       </div>
 
-      <div class="toolbar">
-        <div class="response-search-toolbar">
+      <!-- 搜索所有已捕获接口，并高亮当前详情中的匹配内容。 -->
+      <header class="toolbar">
+        <div class="response-search-toolbar" role="search" aria-label="搜索请求与内容">
+          <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
           <input
             id="searchInput"
             class="search-input"
-            placeholder="搜索内容 / 过滤请求 (Ctrl+F)"
-            title="高亮当前面板中的匹配内容，同时按接口路径过滤左侧请求列表"
+            placeholder="搜索全部接口及内容…"
+            aria-label="搜索全部接口、请求参数和响应内容"
+            title="搜索所有已捕获接口的路径、参数和响应内容；选中接口后高亮具体匹配"
           />
-          <span id="searchCount" class="search-count"></span>
-          <button id="searchCaseSensitiveBtn" class="search-toggle-button" title="区分大小写 (Alt+C)">Aa</button>
-          <button id="searchWholeWordBtn" class="search-toggle-button" title="全词匹配 (Alt+W)">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+          <kbd class="search-shortcut">Ctrl F</kbd>
+          <span id="searchCount" class="search-count" role="status" title="当前查看内容中的匹配位置"></span>
+          <div class="search-options">
+          <button id="searchCaseSensitiveBtn" class="search-toggle-button" aria-label="区分大小写" aria-pressed="false" title="区分大小写 (Alt+C)">Aa</button>
+          <button id="searchWholeWordBtn" class="search-toggle-button" aria-label="全词匹配" aria-pressed="false" title="全词匹配 (Alt+W)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
               <path d="M0 11H1V13H15V11H16V14H0V11Z"/>
               <path d="M6.5 3H7.9L11 11H9.7L9 9H5L4.3 11H3L6.5 3ZM7 4.9L5.4 8.2H8.6L7 4.9Z"/>
             </svg>
           </button>
-          <button id="searchRegexBtn" class="search-toggle-button" title="使用正则表达式 (Alt+R)">.*</button>
-          <button id="prevBtn" class="toolbar-button">↑</button>
-          <button id="nextBtn" class="toolbar-button">↓</button>
+          <button id="searchRegexBtn" class="search-toggle-button" aria-label="使用正则表达式" aria-pressed="false" title="使用正则表达式 (Alt+R)">.*</button>
+          </div>
+          <div class="search-navigation">
+          <button id="prevBtn" class="toolbar-button" aria-label="上一个匹配" title="上一个匹配 (Shift+Enter)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button>
+          <button id="nextBtn" class="toolbar-button" aria-label="下一个匹配" title="下一个匹配 (Enter)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 10 6 6 6-6"/></svg></button>
+          </div>
         </div>
-      </div>
+      </header>
 
       <div id="layout" class="layout">
-        <aside id="requestPanel" class="request-panel">
+        <aside id="requestPanel" class="request-panel" aria-label="请求列表">
           <div class="request-panel-header">
-            <span class="request-panel-title">Requests</span>
+            <span class="request-panel-title"><span class="request-panel-label">请求</span><span id="requestTotalCount" class="request-total-count">0</span></span>
             <span
               id="requestFilterCount"
               class="request-filter-count hidden"
@@ -45,25 +56,34 @@
             ></span>
 
             <div class="request-panel-actions">
+              <label class="keep-log-control" title="保留日志：刷新或跳转页面时保留请求，仍可手动清空">
+                <input id="keepLogCheckbox" type="checkbox" aria-label="保留日志" />
+                <span>保留日志</span>
+              </label>
               <button
                 id="clearRequestsBtn"
                 class="clear-requests-button"
-                title="Clear requests"
+                aria-label="清空请求"
+                title="清空请求"
               >
-                清空
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7M14 10v7"/></svg>
               </button>
 
               <button
                 id="collapseSidebarBtn"
                 class="sidebar-toggle-button"
-                title="Collapse sidebar"
+                aria-label="收起请求列表"
+                title="收起请求列表"
               >
-                ‹
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-12-4 4 4 4"/></svg>
               </button>
             </div>
           </div>
 
-          <div id="requestList" class="request-list"></div>
+          <div id="searchScopeStatus" class="search-scope-status hidden" role="status"></div>
+          <div id="requestList" class="request-list">
+            <div id="requestListPlaceholder" class="request-list-placeholder"><span class="placeholder-line" aria-hidden="true"></span><strong>暂无请求</strong><span>在被检查的页面发起请求<br />JSON 接口会显示在这里</span></div>
+          </div>
         </aside>
 
         <div
@@ -76,26 +96,42 @@
           <button
             id="expandSidebarBtn"
             class="expand-sidebar-button hidden"
-            title="Expand sidebar"
+            aria-label="展开请求列表"
+            title="展开请求列表"
           >
-            ›
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m4-12 4 4-4 4"/></svg>
           </button>
 
+          <!-- 当前请求摘要保留接口身份，切换标签时仍可查看。 -->
+          <div class="request-summary">
+            <span id="activeRequestMethod" class="request-method hidden"></span>
+            <span id="activeRequestPath" class="active-request-path">尚未选择请求</span>
+            <span id="activeRequestStatus" class="request-status hidden"></span>
+          </div>
           <div class="viewer-tabs">
-            <button id="tabResponse" class="viewer-tab is-active">Response</button>
-            <button id="tabRequest" class="viewer-tab">Request</button>
+            <div class="viewer-tab-list" role="tablist" aria-label="请求内容">
+              <button id="tabResponse" class="viewer-tab is-active" role="tab" aria-selected="true" aria-controls="jsonViewer">响应 <span>Response</span></button>
+              <button id="tabRequest" class="viewer-tab" role="tab" aria-selected="false" aria-controls="requestViewer" tabindex="-1">请求 <span>Request</span></button>
+            </div>
+            <span class="viewer-hint">双击字段或值即可复制</span>
           </div>
           <div id="pageCaptureStatus" class="page-capture-status" role="status"></div>
 
-          <div id="jsonViewer" class="json-viewer">
-            <div class="empty">请先从左侧选择一个 JSON 请求</div>
+          <div id="jsonViewer" class="json-viewer" role="tabpanel" aria-labelledby="tabResponse">
+            <div class="viewer-welcome">
+              <div class="welcome-symbol" aria-hidden="true">{<span>…</span>}</div>
+              <h1>让响应更易读</h1>
+              <p>从左侧选择一个 JSON 请求<br />查看结构化响应与请求详情</p>
+              <div class="welcome-tip"><kbd>Ctrl F</kbd><span>查找内容</span><span class="tip-divider"></span><kbd>Ctrl A</kbd><span>复制全部</span></div>
+            </div>
           </div>
 
-          <div id="requestViewer" class="request-viewer hidden"></div>
+          <div id="requestViewer" class="request-viewer hidden" role="tabpanel" aria-labelledby="tabRequest"><div class="empty">从左侧选择一个请求，查看请求详情。</div></div>
         </main>
       </div>
 
-      <div id="toast" class="toast hidden"></div>
+      <footer class="statusbar"><span class="statusbar-count"><span class="status-dot" aria-hidden="true"></span><span id="requestFooterCount">0 个请求</span></span><span class="statusbar-help">Ctrl F 查找<span>Ctrl A 复制全部</span></span><span class="statusbar-format">JSON</span></footer>
+      <div id="toast" class="toast hidden" role="status"></div>
     </div>
 
     <!-- Crypto dependencies load with the panel so encrypted requests can be

@@ -614,3 +614,62 @@ body {
   font-size: 12px;
   line-height: 1.6;
 }
+
+/* ── 手动解密 ────────────────────────────────────────────────────────────── */
+
+.manual-decrypt-field {
+  margin-top: 12px;
+}
+
+.manual-decrypt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.manual-decrypt-result {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  background: #f6f8fa;
+}
+
+.manual-decrypt-result.is-error {
+  border-color: #ff818266;
+  background: #ffebe9;
+}
+
+.manual-decrypt-status {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1a7f37;
+}
+
+.manual-decrypt-result.is-error .manual-decrypt-status {
+  color: #cf222e;
+}
+
+.manual-decrypt-label {
+  margin: 10px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #57606a;
+}
+
+.manual-decrypt-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #1f2328;
+  font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

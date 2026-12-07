@@ -90,6 +90,43 @@ test("reports unsupported pages without installing hooks", async () => {
   assert.equal((await f.call("start")).enabled, false);
 });
 
+test("混合响应的无效填充不能当成解密成功，仍保留请求明文", async () => {
+  const f = fixture();
+  await f.call("start");
+  const key = f.key();
+  const cipher = f.encrypt({ id: 1 }, key);
+  // 构造完整 AES 分组但无合法 PKCS7 填充，避免依赖随机损坏恰好触发异常。
+  const invalid = f.crypto.AES.encrypt(f.crypto.lib.WordArray.create([0, 0, 0, 0], 16), key,
+    { mode: f.crypto.mode.ECB, padding: f.crypto.pad.NoPadding }).ciphertext.toString(f.crypto.enc.Base64);
+  const result = await f.call("read", {
+    requestBody: JSON.stringify({ encryptData: cipher, encryptKey: "rsa" }),
+    responseBody: JSON.stringify({ dataType: 10, data: invalid }),
+  });
+  assert.equal(result.requestText, '{"id":1}');
+  assert.equal(result.responseText, undefined);
+});
+
+test("原生随机数捕获按各自密钥还原乱序请求，覆盖中文、空值和多分组响应", async () => {
+  const f = fixture();
+  f.context.CryptoJS = undefined;
+  f.context.__JSON_RESPONSE_PRIVATE_CRYPTO__ = f.crypto;
+  await f.call("start");
+  const records = Array.from({ length: 32 }, (_, id) => {
+    const key = f.key();
+    const request = { id, text: "中文😀".repeat(id) };
+    const response = { id, count: 0, enabled: false, value: null, text: "响应".repeat(id * 17) };
+    return { request, response, ciphertext: f.encrypt(request, key), encryptedResponse: f.encrypt(response, key) };
+  });
+  for (const record of records.reverse()) {
+    const result = await f.call("read", {
+      requestBody: JSON.stringify({ encryptData: record.ciphertext, encryptKey: "rsa" }),
+      responseBody: JSON.stringify({ dataType: 10, data: record.encryptedResponse }),
+    });
+    assert.deepEqual(JSON.parse(result.requestText), record.request);
+    assert.deepEqual(JSON.parse(result.responseText), record.response);
+  }
+});
+
 test("production fallback captures native random keys and decrypts CryptoJS AES payloads", async () => {
   const f = fixture();
   f.context.CryptoJS = undefined;
@@ -148,6 +185,50 @@ test("private decoder bundle does not replace page CryptoJS and supports fallbac
     const cipher = f.encrypt({ reqBody: { page: 1 } }, f.key());
     const result = await f.call("read", { requestBody: JSON.stringify({ encryptData: cipher, encryptKey: "rsa" }) });
     assert.deepEqual(JSON.parse(result.requestText), { reqBody: { page: 1 } });
+  } finally {
+    await f.call("stop");
+  }
+});
+
+test("已连接一个 CryptoJS 实例时，仍捕获另一个实例生成的混合密钥", async () => {
+  const f = fixture();
+  await f.call("start");
+  try {
+    // 模拟页面同时加载带版本参数和不带参数的模块，后者并未被 AES hook 挂接。
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "lib/crypto-js.js"), "utf8"), f.context);
+    const other = f.context.CryptoJS;
+    assert.notEqual(other, f.crypto);
+    const key = other.enc.Utf8.parse(other.enc.Base64.stringify(other.lib.WordArray.random(16)));
+    const ciphertext = other.AES.encrypt('{"reqBody":{"source":"second-instance"}}', key,
+      { mode: other.mode.ECB, padding: other.pad.Pkcs7 }).ciphertext.toString(other.enc.Base64);
+    const response = other.AES.encrypt('{"ok":true}', key,
+      { mode: other.mode.ECB, padding: other.pad.Pkcs7 }).ciphertext.toString(other.enc.Base64);
+    const result = await f.call("read", {
+      requestBody: JSON.stringify({ encryptData: ciphertext, encryptKey: "rsa" }),
+      responseBody: JSON.stringify({ dataType: 10, data: response }),
+    });
+    assert.equal(result?.requestText, '{"reqBody":{"source":"second-instance"}}');
+    assert.equal(result?.responseText, '{"ok":true}');
+  } finally {
+    await f.call("stop");
+  }
+});
+
+test("扩展升级后替换页面残留的旧捕获会话，不只复用已连接标记", async () => {
+  const f = fixture();
+  await f.call("start");
+  const oldState = f.context.__JSON_RESPONSE_AES_CAPTURE_V1__;
+  // 旧版会话没有能力版本，重新加载扩展时其页面对象可能仍然存活。
+  delete oldState.version;
+  await f.call("start");
+  try {
+    assert.notEqual(f.context.__JSON_RESPONSE_AES_CAPTURE_V1__, oldState);
+    assert.equal(oldState.enabled, false);
+    const ciphertext = f.encrypt({ upgraded: true }, f.key());
+    const result = await f.call("read", {
+      requestBody: JSON.stringify({ encryptData: ciphertext, encryptKey: "rsa" }),
+    });
+    assert.equal(result?.requestText, '{"upgraded":true}');
   } finally {
     await f.call("stop");
   }

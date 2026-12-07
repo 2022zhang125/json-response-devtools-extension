@@ -41,6 +41,8 @@ const CONFIG = {
     // ── Panel behavior ───────────────────────────────────────────────────────
     /** "true" | "false"; whether clicking an API name jumps to Swagger. */
     JUMP_ENABLED: "json-response-jump-enabled",
+    // 是否跨页面导航保留日志，默认关闭。
+    KEEP_LOG: "json-response-keep-log",
 
     // ── Settings file (survives extension updates) ───────────────────────────
     /** Display name of the bound settings file. */

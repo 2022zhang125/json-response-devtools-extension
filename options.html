@@ -185,6 +185,65 @@
           </div>
         </section>
 
+        <!-- ── 手动解密 ─────────────────────────────────────────────────── -->
+        <section class="settings-section">
+          <h2 class="section-title">手动解密</h2>
+          <p class="section-desc">
+            粘贴请求里的 <code>encryptData</code> 和 <code>encryptKey</code>，用 RSA 私钥还原本次
+            AES 密钥并查看明文。私钥留空时，自动依次尝试上方「备用密钥解密」里保存的 RSA + AES
+            私钥配置。
+          </p>
+
+          <div class="setting-item">
+            <div class="form-field">
+              <label class="form-label" for="manualEncryptData">encryptData</label>
+              <textarea
+                id="manualEncryptData"
+                class="setting-textarea"
+                rows="4"
+                spellcheck="false"
+                placeholder="粘贴 encryptData（Base64 密文）"
+              ></textarea>
+            </div>
+
+            <div class="form-field manual-decrypt-field">
+              <label class="form-label" for="manualEncryptKey">encryptKey</label>
+              <textarea
+                id="manualEncryptKey"
+                class="setting-textarea"
+                rows="3"
+                spellcheck="false"
+                placeholder="粘贴 encryptKey（RSA 加密后的本次 AES 密钥，Base64）"
+              ></textarea>
+            </div>
+
+            <div class="form-field manual-decrypt-field">
+              <label class="form-label" for="manualPrivateKey">
+                RSA 私钥
+                <span class="form-hint">留空则使用上方已保存的 RSA + AES 私钥配置</span>
+              </label>
+              <textarea
+                id="manualPrivateKey"
+                class="setting-textarea"
+                rows="4"
+                spellcheck="false"
+                placeholder="-----BEGIN PRIVATE KEY-----"
+              ></textarea>
+            </div>
+
+            <div class="manual-decrypt-actions">
+              <button id="manualClearBtn" class="cancel-button">清空</button>
+              <button id="manualDecryptBtn" class="save-button">解密</button>
+            </div>
+
+            <div
+              id="manualDecryptResult"
+              class="manual-decrypt-result hidden"
+              aria-live="polite"
+            ></div>
+          </div>
+        </section>
+
         <!-- ── 设置文件 ─────────────────────────────────────────────────── -->
         <section class="settings-section">
           <h2 class="section-title">设置文件</h2>

@@ -4,6 +4,8 @@ const resizeHandleEl = document.getElementById("resizeHandle");
 const collapseSidebarBtn = document.getElementById("collapseSidebarBtn");
 const expandSidebarBtn = document.getElementById("expandSidebarBtn");
 const clearRequestsBtn = document.getElementById("clearRequestsBtn");
+// 导航时是否保留日志，由 DevTools 会话维护实际状态。
+const keepLogCheckbox = document.getElementById("keepLogCheckbox");
 const jsonViewerEl = document.getElementById("jsonViewer");
 const requestViewerEl = document.getElementById("requestViewer");
 const tabResponseBtn = document.getElementById("tabResponse");
@@ -11,6 +13,15 @@ const tabRequestBtn = document.getElementById("tabRequest");
 const searchInputEl = document.getElementById("searchInput");
 const searchCountEl = document.getElementById("searchCount");
 const requestFilterCountEl = document.getElementById("requestFilterCount");
+const searchScopeStatusEl = document.getElementById("searchScopeStatus");
+// 请求计数、空状态与当前接口摘要随列表和选中项同步。
+const requestTotalCountEl = document.getElementById("requestTotalCount");
+const requestFooterCountEl = document.getElementById("requestFooterCount");
+const requestListPlaceholderEl = document.getElementById("requestListPlaceholder");
+const activeRequestMethodEl = document.getElementById("activeRequestMethod");
+const activeRequestPathEl = document.getElementById("activeRequestPath");
+const activeRequestStatusEl = document.getElementById("activeRequestStatus");
+const viewerWelcomeTemplate = jsonViewerEl.querySelector(".viewer-welcome").cloneNode(true);
 const prevBtn = document.getElementById("prevBtn");
 const nextBtn = document.getElementById("nextBtn");
 const toastEl = document.getElementById("toast");
@@ -19,7 +30,9 @@ const pageCaptureStatusEl = document.getElementById("pageCaptureStatus");
 let pageCaptureEnabled = false;
 let activePagePlaintext = null;
 
-const searchCaseSensitiveBtn = document.getElementById("searchCaseSensitiveBtn");
+const searchCaseSensitiveBtn = document.getElementById(
+  "searchCaseSensitiveBtn",
+);
 const searchWholeWordBtn = document.getElementById("searchWholeWordBtn");
 const searchRegexBtn = document.getElementById("searchRegexBtn");
 
@@ -33,7 +46,6 @@ const MAX_REQUESTS = 300;
 
 let activeRequest = null;
 let activeJsonText = "";
-let activeJsonData = null;
 let activeProcessedData = null;
 
 // 点击接口名跳转 Swagger 的开关，默认开启
@@ -46,6 +58,19 @@ let currentMatchIndex = -1;
 let searchCaseSensitive = false;
 let searchWholeWord = false;
 let searchUseRegex = false;
+
+// 首次搜索才建立全文索引；只缓存可搜索文本，不生成其他接口的 JSON 树。
+const requestSearchIndex = new Map();
+const MAX_SEARCH_INDEX_BYTES = 64 * 1024 * 1024;
+let searchIndexBytes = 0;
+let searchIndexRequested = false;
+let isSearchIndexLoading = false;
+let isSearchFilterScheduled = false;
+
+// 缓存以单次请求的业务 ID 为键；相同 URL 的不同请求互不复用解密结果。
+const processedRequestCache = new Map();
+const MAX_PROCESSED_CACHE_BYTES = 64 * 1024 * 1024;
+let processedCacheBytes = 0;
 
 // Set once the extension context this panel runs in is torn down (reload /
 // update) — see the context-loss section below. Declared here rather than next
@@ -83,13 +108,23 @@ setupUpdateCheck();
 
 // Re-sync prefix config to devtools.js whenever settings are saved in options page
 window.addEventListener("storage", (event) => {
+  // 解密配置变化才清除派生结果；路径与 Swagger 配置不影响已有明文。
+  const decryptChanged = [CONFIG.STORAGE_KEYS.DECRYPT_ENABLED, CONFIG.STORAGE_KEYS.DECRYPT_CONFIGS,
+    CONFIG.STORAGE_KEYS.DECRYPT_FIELD, CONFIG.STORAGE_KEYS.DECRYPT_KEY,
+    CONFIG.STORAGE_KEYS.DECRYPT_ALGORITHM].includes(event.key);
+  if (decryptChanged) clearProcessedRequestCache();
   if (
     event.key === CONFIG.STORAGE_KEYS.SWAGGER_CONFIGS ||
     event.key === CONFIG.STORAGE_KEYS.API_PREFIX_STRIP ||
     event.key === CONFIG.STORAGE_KEYS.DECRYPT_ENABLED ||
-    event.key === CONFIG.STORAGE_KEYS.DECRYPT_CONFIGS
+    event.key === CONFIG.STORAGE_KEYS.DECRYPT_CONFIGS ||
+    event.key === CONFIG.STORAGE_KEYS.DECRYPT_FIELD ||
+    event.key === CONFIG.STORAGE_KEYS.DECRYPT_KEY ||
+    event.key === CONFIG.STORAGE_KEYS.DECRYPT_ALGORITHM
   ) {
     syncConfigToDevtools();
+    refreshRequestSearchIndex();
+    if (decryptChanged && activeRequest) loadRequestContent(activeRequest);
   }
 
   if (event.key === CONFIG.STORAGE_KEYS.JUMP_ENABLED) {
@@ -121,6 +156,7 @@ function markContextLost() {
   }
 
   isContextLost = true;
+  keepLogCheckbox.disabled = true;
   contextBannerEl.classList.remove("hidden");
   window.clearInterval(updateCheckIntervalId);
 }
@@ -186,12 +222,21 @@ function postToDevtools(message) {
   withContext(() => port?.postMessage(message));
 }
 
+// 只切换后续导航的清理行为，不立即删除现有记录。
+keepLogCheckbox.addEventListener("change", () => {
+  postToDevtools({ type: "set-keep-log", enabled: keepLogCheckbox.checked });
+});
+
 function updatePageCaptureStatus(enabled, error, waiting = false) {
   const changed = pageCaptureEnabled !== enabled;
   pageCaptureEnabled = enabled;
-  pageCaptureStatusEl.textContent = error || (enabled
-    ? "RSA + AES 自动捕获已连接，无需配置密钥。"
-    : waiting ? "正在等待开发页面的加密模块，加载后将自动连接。" : "");
+  pageCaptureStatusEl.textContent =
+    error ||
+    (enabled
+      ? "RSA + AES 自动捕获已连接，无需配置密钥。"
+      : waiting
+        ? "正在等待开发页面的加密模块，加载后将自动连接。"
+        : "");
   if (!enabled) {
     activePagePlaintext = null;
   }
@@ -200,12 +245,18 @@ function updatePageCaptureStatus(enabled, error, waiting = false) {
 
 port?.onMessage.addListener((message) => {
   if (message.type === "init-requests") {
+    keepLogCheckbox.checked = !!message.keepLog;
     updatePageCaptureStatus(!!message.pageCaptureEnabled);
     requests.length = 0;
     requests.push(...message.requests.slice(-MAX_REQUESTS));
     syncConfigToDevtools();
     renderRequestList();
 
+    return;
+  }
+
+  if (message.type === "keep-log-changed") {
+    keepLogCheckbox.checked = message.enabled;
     return;
   }
 
@@ -219,8 +270,23 @@ port?.onMessage.addListener((message) => {
     return;
   }
 
+  if (message.type === "request-search-content") {
+    updateRequestSearchIndex(message);
+    return;
+  }
+
+  if (message.type === "search-content-ready") {
+    isSearchIndexLoading = false;
+    applyRequestFilter();
+    return;
+  }
+
   if (message.type === "request-plaintext") {
-    if (pageCaptureEnabled && activeRequest?.id === message.id && message.plaintext) {
+    if (
+      pageCaptureEnabled &&
+      activeRequest?.id === message.id &&
+      message.plaintext
+    ) {
       activePagePlaintext = {
         ...(activePagePlaintext?.id === message.id ? activePagePlaintext : {}),
         ...message.plaintext,
@@ -242,14 +308,17 @@ port?.onMessage.addListener((message) => {
     }
 
     if (message.ok) {
-      if (pageCaptureEnabled && message.plaintext) {
+      // 历史明文属于该请求，不依赖新页面当前是否已连接捕获。
+      if (message.plaintext) {
         activePagePlaintext = { id: record.id, ...message.plaintext };
       }
       renderRequestViewer(record);
       renderResponseBody(record, message.content);
       if (pageCaptureEnabled) {
-        pageCaptureStatusEl.textContent = activePagePlaintext
+        pageCaptureStatusEl.textContent = typeof activePagePlaintext?.responseText === "string"
           ? "已匹配本次请求的页面明文。"
+          : typeof activePagePlaintext?.requestText === "string"
+            ? "已捕获请求明文，响应尚未成功解密：请检查响应格式，稍后重新选择该请求可重试。"
           : "本次请求未捕获明文：连接前或超出缓存限制的记录仍显示原始内容，可重新发起请求。";
       }
     } else if (message.reason === "oversized") {
@@ -268,11 +337,23 @@ port?.onMessage.addListener((message) => {
 
 // Sliding indicator bar
 const indicatorEl = document.createElement("div");
-indicatorEl.className = "request-list-indicator";
+indicatorEl.className = "request-list-indicator hidden";
 indicatorEl.style.opacity = "0";
 requestListEl.appendChild(indicatorEl);
+setupRequestListResize();
+
+/** 侧栏缩放会改变行高，列表重新布局后同步更新选中条的位置。 */
+function setupRequestListResize() {
+  // 监听列表容器尺寸，不在每次鼠标移动或滚动时遍历请求行。
+  const observer = new ResizeObserver(() => {
+    moveIndicatorTo(findRequestItemEl(activeRequest));
+  });
+  observer.observe(requestListEl);
+}
 
 function moveIndicatorTo(itemEl) {
+  // 透明的绝对定位元素仍会扩大滚动范围；没有选中项时必须退出布局。
+  indicatorEl.classList.toggle("hidden", !itemEl);
   if (!itemEl) {
     indicatorEl.style.opacity = "0";
     return;
@@ -283,14 +364,12 @@ function moveIndicatorTo(itemEl) {
 }
 
 // ── Request list filtering ────────────────────────────────────────────────────
-// The toolbar search box does double duty: it highlights matches inside the
-// active viewer AND narrows the request list by API path, so a keyword like
-// /xxx/aaa/ccc finds the one request among hundreds. Matching honours the same
-// Aa / 全词 / .* toggles as the content search.
+// 搜索同时检查所有接口的元数据、参数和响应全文；详情区继续高亮当前内容。
+// 两处共用 Aa / 全词 / .* 规则，未选中接口也参与匹配。
 
 const filterEmptyEl = document.createElement("div");
 filterEmptyEl.className = "request-list-empty hidden";
-filterEmptyEl.textContent = "无匹配请求 · 关键词只过滤请求路径";
+filterEmptyEl.textContent = "未找到匹配内容的接口";
 requestListEl.appendChild(filterEmptyEl);
 
 // Last pattern that actually compiled. In .* mode a half-typed regex — an
@@ -299,7 +378,207 @@ requestListEl.appendChild(filterEmptyEl);
 // the previous good pattern holds until the new one parses.
 let lastValidFilterRegex = null;
 
-function applyRequestFilter() {
+/** 首次搜索订阅已有内容，之后由 DevTools 推送新增或更新的缓存。 */
+function ensureRequestSearchIndex() {
+  // 订阅只发送一次，输入变化使用本地索引，不重复读取或传输响应体。
+  if (searchIndexRequested || isContextLost || !port) return;
+  searchIndexRequested = true;
+  isSearchIndexLoading = true;
+  postToDevtools({ type: "subscribe-search-content" });
+}
+
+/** 解密配置变化后重建索引，使搜索内容与当前展示规则保持一致。 */
+function refreshRequestSearchIndex() {
+  // 清除旧文本后按需重新订阅快照，不修改当前接口身份。
+  requestSearchIndex.clear();
+  searchIndexBytes = 0;
+  searchIndexRequested = false;
+  isSearchIndexLoading = false;
+  applyRequestFilter(true);
+}
+
+/** 获取本次请求的参数明文，重复查看、搜索与复制均复用同一份结果。 */
+function getProcessedRequestData(request, plaintext = activePagePlaintext) {
+  // 参数源属于当前业务 ID，原文或该条捕获明文变化时才重新计算。
+  const entry = getProcessedRequestEntry(request, plaintext);
+  const source = request.requestBody || "";
+  if (entry.payloadReady && entry.payloadSource === source) return entry.payload;
+  entry.payload = tryDecryptPayload(JSON.parse(source), request, entry.plaintext);
+  entry.payloadSource = source;
+  entry.payloadReady = true;
+  retainProcessedRequestEntry(entry);
+  return entry.payload;
+}
+
+/** 获取本次请求的响应明文，不因选择其他请求或切换标签再次解密。 */
+function getProcessedResponseData(request, text, plaintext = activePagePlaintext) {
+  // 比较正文用于识别缓存内容本身，并非判断异步响应的新旧顺序。
+  const entry = getProcessedRequestEntry(request, plaintext);
+  if (entry.responseReady && entry.responseSource === text) return entry.response;
+  entry.response = tryDecryptFields(JSON.parse(text), request, entry.plaintext);
+  entry.responseSource = text;
+  entry.responseReady = true;
+  retainProcessedRequestEntry(entry);
+  return entry.response;
+}
+
+/** 读取一条记录的缓存，仅补齐该条请求新到达的捕获明文。 */
+function getProcessedRequestEntry(request, plaintext) {
+  // 1. 每个业务 ID 持有独立的请求与响应缓存，访问时移动到最近使用位置。
+  let entry = processedRequestCache.get(request.id);
+  if (!entry) entry = { bytes: 0, plaintext: { id: request.id }, payloadReady: false, responseReady: false };
+  processedRequestCache.delete(request.id);
+  processedRequestCache.set(request.id, entry);
+
+  // 2. 缺少新明文时保留本次已捕获结果，导航后的历史记录仍可复用。
+  if (plaintext?.id !== request.id) return entry;
+  if (typeof plaintext.requestText === "string" && plaintext.requestText !== entry.plaintext.requestText) {
+    entry.plaintext.requestText = plaintext.requestText;
+    entry.payloadReady = false;
+  }
+
+  // 3. 响应明文变化只失效响应部分，不清除其他请求或已完成的参数缓存。
+  if (typeof plaintext.responseText === "string" && plaintext.responseText !== entry.plaintext.responseText) {
+    entry.plaintext.responseText = plaintext.responseText;
+    entry.responseReady = false;
+  }
+  return entry;
+}
+
+/** 限制解密缓存大小，避免长期调试时保留无限增长的派生对象。 */
+function retainProcessedRequestEntry(entry) {
+  // 字符串长度用于保守估算正文和 JSON 结果的内存；淘汰仅影响对应记录。
+  processedCacheBytes -= entry.bytes;
+  entry.bytes = ((entry.payloadSource?.length || 0) + (entry.responseSource?.length || 0)
+    + (entry.payloadReady ? JSON.stringify(entry.payload).length : 0)
+    + (entry.responseReady ? JSON.stringify(entry.response).length : 0)
+    + (entry.plaintext.requestText?.length || 0) + (entry.plaintext.responseText?.length || 0)) * 2;
+  processedCacheBytes += entry.bytes;
+  for (const key of processedRequestCache.keys()) {
+    if (processedCacheBytes <= MAX_PROCESSED_CACHE_BYTES) break;
+    clearProcessedRequestCache(key);
+  }
+}
+
+/** 按记录释放缓存；未指定 ID 时用于清空列表或切换解密配置。 */
+function clearProcessedRequestCache(id) {
+  if (id === undefined) {
+    processedRequestCache.clear();
+    processedCacheBytes = 0;
+    return;
+  }
+  // 删除不存在的记录无需改变总量。
+  const entry = processedRequestCache.get(id);
+  if (!entry) return;
+  processedCacheBytes -= entry.bytes;
+  processedRequestCache.delete(id);
+}
+
+/** 序列化展示数据时还原解密字段名，支持按用户看到的字段进行全词搜索。 */
+function stringifySearchValue(value) {
+  // 仅重命名展示用的 __dec__ 前缀，原值和数组顺序保持不变。
+  return JSON.stringify(value, (key, item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.entries(item).map(([name, field]) => [
+      name.startsWith("__dec__") ? name.slice(7) : name, field,
+    ]));
+  });
+}
+
+/** 为单个接口提取解密后的参数与响应，不依赖当前选中接口的明文。 */
+function buildRequestSearchText(request, content, plaintext) {
+  // 1. 明文与消息中的业务 ID 绑定，避免跨接口使用捕获结果。
+  const capture = plaintext ? { ...plaintext, id: request.id } : null;
+  const parts = [];
+
+  // 2. 请求参数复用详情页的解密优先级，非 JSON 参数保留原始文本。
+  if (request.requestBody) {
+    try {
+      parts.push(stringifySearchValue(getProcessedRequestData(request, capture)));
+    } catch {
+      parts.push(request.requestBody);
+    }
+  } else if (typeof plaintext?.requestText === "string") {
+    parts.push(plaintext.requestText);
+  }
+
+  // 3. 响应保持 JSON 根节点的 0、false、null；无法解析时仍可搜索原始文本。
+  if (typeof content === "string") {
+    try {
+      parts.push(stringifySearchValue(getProcessedResponseData(request, content, capture)));
+    } catch {
+      parts.push(content);
+    }
+  } else if (typeof plaintext?.responseText === "string") {
+    parts.push(plaintext.responseText);
+  }
+  return parts.join("\n");
+}
+
+/** 输入或匹配模式变化时，统一重新计算已有全文的命中结果。 */
+function refreshSearchContentMatches(regex) {
+  // 每份大文本仅在关键词改变时扫描一次，行切换和新响应不会重复扫描全部正文。
+  for (const entry of requestSearchIndex.values()) {
+    entry.matched = !!regex && testFilterRegex(regex, entry.text);
+  }
+}
+
+/** 接收一个接口的可搜索内容，并以有限内存保留最近的索引。 */
+function updateRequestSearchIndex(message) {
+  // 1. 清空或淘汰后的业务 ID 不再入索引，不恢复已删除的记录。
+  const request = requests.find((item) => item.id === message.id);
+  if (!request) return;
+  if (message.reason) clearProcessedRequestCache(message.id);
+  const previous = requestSearchIndex.get(message.id);
+  if (previous) searchIndexBytes -= previous.bytes;
+  requestSearchIndex.delete(message.id);
+
+  // 2. 仅处理本条新增正文，元数据仍可在正文不可用时参与匹配。
+  const text = buildRequestSearchText(request, message.content, message.plaintext);
+  const entry = {
+    text, bytes: text.length * 2, reason: message.reason || "",
+    matched: !!searchText.trim() && testFilterRegex(lastValidFilterRegex, text),
+  };
+  requestSearchIndex.set(message.id, entry);
+  searchIndexBytes += entry.bytes;
+
+  // 3. 索引与响应缓存一样受大小限制；被淘汰的正文明确标记为不可搜索。
+  for (const indexed of requestSearchIndex.values()) {
+    if (searchIndexBytes <= MAX_SEARCH_INDEX_BYTES) break;
+    searchIndexBytes -= indexed.bytes;
+    indexed.text = "";
+    indexed.bytes = 0;
+    indexed.matched = false;
+    indexed.reason = "index-limit";
+  }
+
+  // 同一批缓存消息合并为一次列表更新，避免每条正文都遍历全部 DOM。
+  if (!isSearchFilterScheduled) {
+    isSearchFilterScheduled = true;
+    window.setTimeout(() => {
+      isSearchFilterScheduled = false;
+      applyRequestFilter();
+    }, 0);
+  }
+}
+
+/** 搜索范围与不完整响应明确展示，避免把无法读取误认为没有匹配。 */
+function updateSearchScopeStatus(isFiltering, visible) {
+  searchScopeStatusEl.classList.toggle("hidden", !isFiltering);
+  if (!isFiltering) return;
+  const unavailable = requests.filter((request) => {
+    const entry = requestSearchIndex.get(request.id);
+    return !request.canceled && (!entry || !!entry.reason);
+  }).length;
+  searchScopeStatusEl.textContent = isSearchIndexLoading ? "正在搜索全部接口…"
+    : `命中 ${visible} 个接口${unavailable ? ` · ${unavailable} 条响应暂不可搜索` : ""}`;
+  searchScopeStatusEl.title = unavailable
+    ? "已搜索接口路径、请求参数和可用响应；超大、尚未缓存或已淘汰的响应无法全文搜索。"
+    : "已搜索全部接口的路径、请求参数和响应内容。";
+}
+
+/** 按元数据和全文命中过滤列表；切换请求时复用已有全文匹配结果。 */
+function applyRequestFilter(refreshContent = false) {
   const query = searchText.trim();
   const isFiltering = Boolean(query);
 
@@ -310,6 +589,8 @@ function applyRequestFilter() {
   }
 
   const regex = isFiltering ? lastValidFilterRegex : null;
+  if (refreshContent) refreshSearchContentMatches(regex);
+  if (isFiltering && regex) ensureRequestSearchIndex();
 
   let visible = 0;
   let total = 0;
@@ -338,25 +619,31 @@ function applyRequestFilter() {
   }
 
   updateRequestFilterCount(isFiltering, visible, total);
-  filterEmptyEl.classList.toggle("hidden", !isFiltering || visible > 0);
+  updateSearchScopeStatus(isFiltering, visible);
+  filterEmptyEl.classList.toggle("hidden", !isFiltering || visible > 0 || isSearchIndexLoading);
 
   // Hidden rows change every offsetTop below them.
   moveIndicatorTo(findRequestItemEl(activeRequest));
 }
 
-// Matched against the stripped API path AND the raw pathname: the row shows the
-// full URL, so a keyword living in the prefix that normalizeApiPath() removed is
-// visible on screen and has to still find its row.
+// 元数据不依赖响应缓存；全文命中由索引提供，因此无需先点击该接口。
 function matchesRequestFilter(el, regex) {
   if (!regex) {
     return true;
   }
 
-  return testFilterRegex(regex, el.__apiPath) || testFilterRegex(regex, el.__rawPath);
+  return (
+    testFilterRegex(regex, el.__apiPath) || testFilterRegex(regex, el.__rawPath) ||
+    testFilterRegex(regex, el.__request.url) || testFilterRegex(regex, el.__request.requestBody) ||
+    testFilterRegex(regex, getRequestStatusText(el.__request)) ||
+    (el.__request.requestHeaders || []).some(({ name, value }) =>
+      testFilterRegex(regex, name) || testFilterRegex(regex, value)) ||
+    !!requestSearchIndex.get(el.__request.id)?.matched
+  );
 }
 
 function testFilterRegex(regex, text) {
-  if (!text) {
+  if (!regex || !text) {
     return false;
   }
 
@@ -367,8 +654,14 @@ function testFilterRegex(regex, text) {
 }
 
 function updateRequestFilterCount(isFiltering, visible, total) {
+  // 过滤计数与总数分别展示，空列表占位仅在没有任何请求时出现。
   requestFilterCountEl.classList.toggle("hidden", !isFiltering);
   requestFilterCountEl.textContent = isFiltering ? `${visible} / ${total}` : "";
+  requestTotalCountEl.textContent = total;
+  requestFooterCountEl.textContent = isFiltering
+    ? `${visible} / ${total} 个请求`
+    : `${total} 个请求`;
+  requestListPlaceholderEl.classList.toggle("hidden", total > 0);
 }
 
 function findRequestItemEl(request) {
@@ -423,6 +716,10 @@ function addRequest(request) {
   while (requests.length > MAX_REQUESTS) {
     const dropped = requests.shift();
     findRequestItemEl(dropped)?.remove();
+    const indexed = requestSearchIndex.get(dropped.id);
+    if (indexed) searchIndexBytes -= indexed.bytes;
+    requestSearchIndex.delete(dropped.id);
+    clearProcessedRequestCache(dropped.id);
 
     if (activeRequest === dropped) {
       activeRequest = null;
@@ -433,13 +730,27 @@ function addRequest(request) {
   // Only worth a pass when a filter is actually narrowing the list.
   if (searchText.trim()) {
     applyRequestFilter();
+  } else {
+    updateRequestFilterCount(false, requests.length, requests.length);
   }
 }
 
 function buildRequestItem(request) {
   const item = document.createElement("div");
   item.className = "request-item";
+  item.classList.toggle("request-item--canceled", !!request.canceled);
   item.__request = request;
+  // 整行可由键盘激活，接口名的 Swagger 点击行为仍由原处理器负责。
+  item.tabIndex = 0;
+  item.setAttribute("role", "button");
+  item.setAttribute("aria-label", `${request.method || ""} ${getRequestName(request.url)}，状态 ${getRequestStatusText(request)}`);
+  item.addEventListener("keydown", (event) => {
+    // Enter 和空格复用选中逻辑，阻止空格滚动列表。
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      item.click();
+    }
+  });
 
   const main = document.createElement("div");
   main.className = "request-item-main";
@@ -476,9 +787,9 @@ function buildRequestItem(request) {
     : "";
 
   const status = document.createElement("span");
-  status.className = `request-status ${getStatusClass(request.status)}`;
-  status.textContent = request.status || "-";
-  status.title = `${request.status || "-"} ${request.statusText || ""}`;
+  status.className = `request-status ${getRequestStatusClass(request)}`;
+  status.textContent = getRequestStatusText(request);
+  status.title = request.canceled ? (request.error || "请求已取消") : `${request.status || "-"} ${request.statusText || ""}`;
 
   const url = document.createElement("div");
   url.className = "request-url";
@@ -494,6 +805,7 @@ function buildRequestItem(request) {
     for (const el of requestListEl.children) {
       if (el === indicatorEl) continue;
       el.classList.toggle("is-active", el.__request === request);
+      if (el.__request) el.setAttribute("aria-current", String(el.__request === request));
     }
     // Re-runs the filter: the previously selected row was pinned visible only
     // because it was selected, so it may drop out now.
@@ -504,12 +816,30 @@ function buildRequestItem(request) {
   return item;
 }
 
-// Records contain metadata only. Each selection asks DevTools for the body and
-// neither side retains the returned response text for later selections.
+/** 同步当前接口身份；清空时恢复提示，不展示过期的方法或状态。 */
+function renderRequestSummary(request) {
+  // 摘要只消费已有元数据，不增加网络请求或响应缓存。
+  activeRequestMethodEl.classList.toggle("hidden", !request?.method);
+  activeRequestMethodEl.textContent = request?.method || "";
+  activeRequestPathEl.textContent = request ? getRequestName(request.url) : "尚未选择请求";
+  activeRequestPathEl.title = request?.url || "";
+  activeRequestStatusEl.className = `request-status ${request ? getRequestStatusClass(request) : "hidden"}`;
+  activeRequestStatusEl.textContent = request ? getRequestStatusText(request) : "—";
+  activeRequestStatusEl.title = request?.canceled ? (request.error || "请求已取消")
+    : request ? `${request.status || "—"} ${request.statusText || ""}` : "";
+}
+
+// Records contain metadata only. Each selection asks DevTools for the body;
+// DevTools serves it from the bounded cache it filled when the request finished,
+// so a reclaimed HAR body still renders long after the fact.
 function loadRequestContent(request) {
   activePagePlaintext = null;
+  renderRequestSummary(request);
   renderRequestViewer(request);
-
+  if (request.canceled) {
+    showViewerMessage("请求已取消，未获取响应体。");
+    return;
+  }
   if (request.oversized) {
     showViewerMessage("响应体过大，已跳过捕获（> 5 MB）。");
     return;
@@ -527,6 +857,7 @@ function loadRequestContent(request) {
 // from a broken viewer — the panel goes blank right after the loading placeholder
 // and there is no way to tell it apart from a crash.
 function getContentErrorText(reason) {
+  if (reason === "canceled") return "请求已取消，未获取响应体。";
   if (reason === "gone") {
     return "响应体已被 DevTools 回收，重新发起该请求后可再次查看。";
   }
@@ -540,7 +871,6 @@ function getContentErrorText(reason) {
 
 function showViewerMessage(text) {
   activeJsonText = "";
-  activeJsonData = null;
   activeProcessedData = null;
 
   jsonViewerEl.replaceChildren();
@@ -558,12 +888,11 @@ function showViewerMessage(text) {
 function renderResponseBody(request, text) {
   activeJsonText = text;
 
-  let parsed;
+  let processed;
 
   try {
-    parsed = JSON.parse(activeJsonText);
+    processed = getProcessedResponseData(request, activeJsonText);
   } catch (error) {
-    activeJsonData = null;
     activeProcessedData = null;
     jsonViewerEl.replaceChildren();
 
@@ -577,9 +906,7 @@ function renderResponseBody(request, text) {
     return;
   }
 
-  activeJsonData = parsed;
-
-  activeProcessedData = tryDecryptFields(parsed, request);
+  activeProcessedData = processed;
   renderJson(activeProcessedData);
   refreshSearchMatches(false);
 }
@@ -617,9 +944,14 @@ function createObjectLikeNode(value, key, openToken, closeToken, summary) {
   const toggle = document.createElement("button");
   toggle.className = "json-tree-toggle";
   toggle.textContent = "▾";
+  // 树节点折叠状态同时提供给辅助技术。
+  toggle.setAttribute("aria-label", key === undefined ? "展开或收起 JSON 节点" : `展开或收起 ${key}`);
+  toggle.setAttribute("aria-expanded", "true");
 
   const keyElement = createKeyElement(key);
   const open = createSpan("json-punctuation", openToken);
+  // 开括号常驻；折叠时只补省略号与右括号，避免重复生成一对括号。
+  const collapsedEnd = createSpan("json-punctuation hidden", ` … ${closeToken}`);
   const summaryElement = createHighlightedSpan("json-summary", summary);
   summaryElement.title = "Double-click to copy this object or array";
 
@@ -633,7 +965,7 @@ function createObjectLikeNode(value, key, openToken, closeToken, summary) {
     line.appendChild(createSpan("json-punctuation", ": "));
   }
 
-  line.append(open, summaryElement);
+  line.append(open, collapsedEnd, summaryElement);
 
   const children = document.createElement("div");
   children.className = "json-tree-children";
@@ -660,11 +992,10 @@ function createObjectLikeNode(value, key, openToken, closeToken, summary) {
     children.style.display = collapsed ? "none" : "";
     closeLine.style.display = collapsed ? "none" : "";
     toggle.textContent = collapsed ? "▸" : "▾";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
 
-    setHighlightedText(
-      summaryElement,
-      collapsed ? `${openToken}...${closeToken} ${summary}` : summary,
-    );
+    // 展开时右括号位于独立闭合行，折叠后移至当前头行。
+    collapsedEnd.classList.toggle("hidden", !collapsed);
   });
 
   node.append(line, children, closeLine);
@@ -708,7 +1039,7 @@ function createKeyElement(key) {
   if (isDecrypted) {
     const badge = document.createElement("span");
     badge.className = "json-decrypt-badge";
-    badge.textContent = "🔓";
+    badge.textContent = "已解密";
     badge.title = "此字段已自动解密";
     keyElement.appendChild(badge);
   }
@@ -847,7 +1178,9 @@ function appendHighlightedText(element, text) {
     const end = start + match[0].length;
 
     if (start > lastIndex) {
-      element.appendChild(document.createTextNode(text.slice(lastIndex, start)));
+      element.appendChild(
+        document.createTextNode(text.slice(lastIndex, start)),
+      );
     }
 
     const mark = document.createElement("mark");
@@ -865,7 +1198,9 @@ function appendHighlightedText(element, text) {
 
 function buildSearchRegex(query) {
   try {
-    let pattern = searchUseRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let pattern = searchUseRegex
+      ? query
+      : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
     if (searchWholeWord) {
       pattern = `\\b${pattern}\\b`;
@@ -1003,7 +1338,7 @@ let searchDebounceId = 0;
 function applySearchText(value) {
   searchText = value;
   currentMatchIndex = 0;
-  applyRequestFilter();
+  applyRequestFilter(true);
   rerenderActiveView();
 }
 
@@ -1121,7 +1456,7 @@ function getPrettyRequestText() {
 
   if (body) {
     try {
-      return JSON.stringify(tryDecryptPayload(JSON.parse(body)), null, 2);
+      return JSON.stringify(getProcessedRequestData(activeRequest), null, 2);
     } catch {
       return body;
     }
@@ -1243,6 +1578,17 @@ function normalizeApiPath(pathname) {
   }
 
   return normalizedPath;
+}
+
+/** 列表、摘要与请求详情使用同一份状态文案。 */
+function getRequestStatusText(request) {
+  // 取消保留原始状态码，仅改变界面显示的标签。
+  return request.canceled ? "cancel" : String(request.status || "-");
+}
+
+/** 取消状态使用危险色，其他 HTTP 状态沿用原分类。 */
+function getRequestStatusClass(request) {
+  return request.canceled ? "is-error" : getStatusClass(request.status);
 }
 
 function getStatusClass(status) {
@@ -1476,10 +1822,14 @@ function clearRequests() {
 
 function clearRequestsLocal() {
   requests.length = 0;
+  // 导航或手动清空同步释放全文索引，后续响应继续按订阅进入索引。
+  requestSearchIndex.clear();
+  searchIndexBytes = 0;
+  isSearchIndexLoading = false;
+  clearProcessedRequestCache();
 
   activeRequest = null;
   activeJsonText = "";
-  activeJsonData = null;
   activeProcessedData = null;
 
   searchText = "";
@@ -1494,19 +1844,19 @@ function clearRequestsLocal() {
   moveIndicatorTo(null);
   applyRequestFilter();
 
-  jsonViewerEl.replaceChildren();
+  // 清空后恢复与首次打开一致的引导，并清除当前接口摘要。
+  jsonViewerEl.replaceChildren(viewerWelcomeTemplate.cloneNode(true));
   requestViewerEl.replaceChildren();
-
   const empty = document.createElement("div");
   empty.className = "empty";
-  empty.textContent = "Select a JSON request from the left panel.";
-
-  jsonViewerEl.appendChild(empty);
+  empty.textContent = "从左侧选择一个请求，查看请求详情。";
+  requestViewerEl.appendChild(empty);
+  renderRequestSummary(null);
 
   updateSearchCount();
   updateSearchButtons();
 
-  showToast("Requests cleared");
+  showToast("已清空请求");
 }
 
 function openSwaggerAndSearch(displayPath, originalUrl) {
@@ -1630,7 +1980,9 @@ function buildSwaggerUrl(base, suffix) {
 function getSwaggerConfigs() {
   const stored = localStorage.getItem(CONFIG.STORAGE_KEYS.SWAGGER_CONFIGS);
   if (stored) {
-    try { return JSON.parse(stored); } catch {}
+    try {
+      return JSON.parse(stored);
+    } catch {}
   }
   // Legacy fallback
   const base = localStorage.getItem(CONFIG.STORAGE_KEYS.SWAGGER_BASE) || "";
@@ -1638,9 +1990,15 @@ function getSwaggerConfigs() {
   const suffix =
     localStorage.getItem(CONFIG.STORAGE_KEYS.SWAGGER_SUFFIX) ||
     CONFIG.SWAGGER_URL_SUFFIX;
-  const prefixesRaw = localStorage.getItem(CONFIG.STORAGE_KEYS.API_PREFIX_STRIP);
+  const prefixesRaw = localStorage.getItem(
+    CONFIG.STORAGE_KEYS.API_PREFIX_STRIP,
+  );
   let prefixes = CONFIG.API_PATH_PREFIX_STRIP;
-  if (prefixesRaw) { try { prefixes = JSON.parse(prefixesRaw); } catch {} }
+  if (prefixesRaw) {
+    try {
+      prefixes = JSON.parse(prefixesRaw);
+    } catch {}
+  }
   return [{ id: "legacy", name: "", base, suffix, prefixes }];
 }
 
@@ -1648,12 +2006,8 @@ function findMatchingSwaggerConfig(pathname, configs) {
   let best = configs[0];
   let bestLen = -1;
   for (const cfg of configs) {
-    for (const prefix of (cfg.prefixes || [])) {
-      if (
-        prefix &&
-        pathname.startsWith(prefix) &&
-        prefix.length > bestLen
-      ) {
+    for (const prefix of cfg.prefixes || []) {
+      if (prefix && pathname.startsWith(prefix) && prefix.length > bestLen) {
         best = cfg;
         bestLen = prefix.length;
       }
@@ -1668,7 +2022,10 @@ function getAllPrefixList() {
   const list = [];
   for (const cfg of configs) {
     for (const p of cfg.prefixes || []) {
-      if (p && !seen.has(p)) { seen.add(p); list.push(p); }
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        list.push(p);
+      }
     }
   }
   // Longest prefix first for correct stripping
@@ -1716,20 +2073,12 @@ function setupUpdateCheck() {
 
 // ── Decrypt helpers ───────────────────────────────────────────────────────────
 
-function tryDecryptFields(data, request) {
+/** 响应先尝试配置的 SM4，失败后使用混合解密，最后保留固定 AES 兼容。 */
+function tryDecryptFields(data, request, plaintext = activePagePlaintext) {
   if (!data || typeof data !== "object") return data;
 
-  if (activePagePlaintext && activePagePlaintext.id === request?.id && typeof activePagePlaintext.responseText === "string") {
-    return withDecryptedData(data, activePagePlaintext.responseText);
-  }
-
-  if (!isDecryptWanted()) return data;
-
-  const keys = getDecryptKeys();
-
-  const hybridResponse = decryptHybridResponse(data, request?.requestBody, keys);
-  if (hybridResponse) return hybridResponse;
-
+  // 1. 固定密钥沿用设置开关，响应仅处理用户配置的目标字段。
+  const keys = isDecryptWanted() ? getDecryptKeys() : [];
   const fieldRaw =
     localStorage.getItem(CONFIG.STORAGE_KEYS.DECRYPT_FIELD) || "data";
   const fields = fieldRaw
@@ -1737,9 +2086,34 @@ function tryDecryptFields(data, request) {
     .map((f) => f.trim())
     .filter(Boolean);
 
-  if (fields.length === 0) return data;
+  const sm4State = { decrypted: false };
+  const sm4Result = decryptObjectFields(
+    data,
+    fields,
+    keys.filter((item) => item.algorithm === "SM4"),
+    sm4State,
+  );
+  const aesKeys = keys.filter((item) => item.algorithm === "AES");
+  if (sm4State.decrypted)
+    return decryptObjectFields(sm4Result, fields, aesKeys);
 
-  return decryptObjectFields(data, fields, keys);
+  // 2. 自动捕获无需配置密钥；未捕获时再用私钥恢复本次请求的 AES 密钥。
+  if (
+    plaintext &&
+    plaintext.id === request?.id &&
+    typeof plaintext.responseText === "string"
+  ) {
+    return withDecryptedData(data, plaintext.responseText);
+  }
+  const hybridResponse = decryptHybridResponse(
+    data,
+    request?.requestBody,
+    keys,
+  );
+  if (hybridResponse) return hybridResponse;
+
+  // 3. 兼容原有固定 AES 配置，全部失败时保留密文。
+  return decryptObjectFields(data, fields, aesKeys);
 }
 
 /**
@@ -1748,14 +2122,19 @@ function tryDecryptFields(data, request) {
  * per-request AES key, so only configured RSA private keys are attempted.
  */
 function decryptHybridResponse(response, requestBody, keys) {
-  if (response?.dataType !== 10 || typeof response.data !== "string") return null;
+  if (response?.dataType !== 10 || typeof response.data !== "string")
+    return null;
 
   const request = parseJsonObject(requestBody);
   if (!request?.encryptKey) return null;
 
   for (const keyConfig of keys) {
     if (keyConfig.algorithm !== "HYBRID_RSA_AES") continue;
-    const result = DECRYPTOR.decryptHybrid(response.data, request.encryptKey, keyConfig.key);
+    const result = DECRYPTOR.decryptHybrid(
+      response.data,
+      request.encryptKey,
+      keyConfig.key,
+    );
     if (!result) continue;
 
     return withDecryptedData(response, result.decrypted);
@@ -1764,22 +2143,34 @@ function decryptHybridResponse(response, requestBody, keys) {
   return null;
 }
 
-function decryptObjectFields(obj, fields, keys) {
+/** 递归解密目标字段；fields 为 null 时处理所有字符串，成功状态由调用方收集。 */
+function decryptObjectFields(obj, fields, keys, state) {
+  if (!keys.length) return obj;
   if (Array.isArray(obj)) {
-    return obj.map((item) => decryptObjectFields(item, fields, keys));
+    return obj.map((item) => decryptObjectFields(item, fields, keys, state));
   }
 
   if (obj !== null && typeof obj === "object") {
     const result = {};
     for (const [k, v] of Object.entries(obj)) {
-      if (fields.includes(k) && typeof v === "string" && v.length > 0) {
-        // Try each key in order until one succeeds
+      // 已解密的值是展示明文，后续算法不能再次处理其中的内容。
+      if (k.startsWith("__dec__")) {
+        result[k] = v;
+        continue;
+      }
+      if (
+        (!fields || fields.includes(k)) &&
+        typeof v === "string" &&
+        v.length > 0
+      ) {
+        // 同类算法存在多组密钥时逐一尝试，失败后保留原字段。
         let decrypted = null;
         for (const keyConfig of keys) {
           decrypted = DECRYPTOR.decrypt(v, keyConfig.algorithm, keyConfig.key);
           if (decrypted) break;
         }
         if (decrypted) {
+          if (state) state.decrypted = true;
           try {
             result[`__dec__${k}`] = JSON.parse(decrypted);
           } catch {
@@ -1789,7 +2180,7 @@ function decryptObjectFields(obj, fields, keys) {
           result[k] = v;
         }
       } else {
-        result[k] = decryptObjectFields(v, fields, keys);
+        result[k] = decryptObjectFields(v, fields, keys, state);
       }
     }
     return result;
@@ -1802,7 +2193,9 @@ function getDecryptKeys() {
   const stored = localStorage.getItem(CONFIG.STORAGE_KEYS.DECRYPT_CONFIGS);
   if (stored) {
     try {
-      return JSON.parse(stored).filter((k) => k.algorithm && (k.key || k.algorithm === "HYBRID_RSA_AES"));
+      return JSON.parse(stored).filter(
+        (k) => k.algorithm && (k.key || k.algorithm === "HYBRID_RSA_AES"),
+      );
     } catch {}
   }
   // Legacy fallback
@@ -1813,31 +2206,52 @@ function getDecryptKeys() {
   return [];
 }
 
-// Like tryDecryptFields but tries ALL string values regardless of field name.
-// Used for request payload where field names may not match the configured target fields.
-function tryDecryptPayload(data) {
+/** 请求载荷与响应保持同一优先级，SM4 可匹配任意字符串字段。 */
+function tryDecryptPayload(data, request = activeRequest, plaintext = activePagePlaintext) {
   if (!data || typeof data !== "object") return data;
 
-  if (activePagePlaintext && activePagePlaintext.id === activeRequest?.id && typeof activePagePlaintext.requestText === "string") {
-    return withDecryptedData(data, activePagePlaintext.requestText, true);
+  // 1. 先尝试所有已启用的 SM4 密钥，与配置列表的排列顺序无关。
+  const keys = isDecryptWanted() ? getDecryptKeys() : [];
+  const sm4State = { decrypted: false };
+  const sm4Result = decryptAllStringFields(
+    data,
+    keys.filter((item) => item.algorithm === "SM4"),
+    sm4State,
+  );
+  const aesKeys = keys.filter((item) => item.algorithm === "AES");
+  if (sm4State.decrypted) return decryptAllStringFields(sm4Result, aesKeys);
+
+  // 2. SM4 未成功时，再读取该请求的捕获明文或执行 RSA 私钥解密。
+  if (
+    plaintext &&
+    plaintext.id === request?.id &&
+    typeof plaintext.requestText === "string"
+  ) {
+    return withDecryptedData(data, plaintext.requestText, true);
   }
 
-  if (!isDecryptWanted()) return data;
-
-  const hybridPayload = decryptHybridPayload(data, getDecryptKeys());
+  const hybridPayload = decryptHybridPayload(data, keys);
   if (hybridPayload) return hybridPayload;
 
-  return decryptAllStringFields(data, getDecryptKeys());
+  // 3. 固定 AES 是最后的兼容方式；失败不修改原始字段。
+  return decryptAllStringFields(data, aesKeys);
 }
 
 function decryptHybridPayload(payload, keys) {
-  if (typeof payload.encryptData !== "string" || typeof payload.encryptKey !== "string") {
+  if (
+    typeof payload.encryptData !== "string" ||
+    typeof payload.encryptKey !== "string"
+  ) {
     return null;
   }
 
   for (const keyConfig of keys) {
     if (keyConfig.algorithm !== "HYBRID_RSA_AES") continue;
-    const result = DECRYPTOR.decryptHybrid(payload.encryptData, payload.encryptKey, keyConfig.key);
+    const result = DECRYPTOR.decryptHybrid(
+      payload.encryptData,
+      payload.encryptKey,
+      keyConfig.key,
+    );
     if (!result) continue;
 
     return withDecryptedData(payload, result.decrypted, true);
@@ -1871,37 +2285,9 @@ function parseDecryptedValue(value) {
   }
 }
 
-function decryptAllStringFields(obj, keys) {
-  if (Array.isArray(obj)) {
-    return obj.map((item) => decryptAllStringFields(item, keys));
-  }
-
-  if (obj !== null && typeof obj === "object") {
-    const result = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof v === "string" && v.length > 0) {
-        let decrypted = null;
-        for (const keyConfig of keys) {
-          decrypted = DECRYPTOR.decrypt(v, keyConfig.algorithm, keyConfig.key);
-          if (decrypted) break;
-        }
-        if (decrypted) {
-          try {
-            result[`__dec__${k}`] = JSON.parse(decrypted);
-          } catch {
-            result[`__dec__${k}`] = decrypted;
-          }
-        } else {
-          result[k] = v;
-        }
-      } else {
-        result[k] = decryptAllStringFields(v, keys);
-      }
-    }
-    return result;
-  }
-
-  return obj;
+/** 请求不限定字段名，复用响应的递归解密和成功判断。 */
+function decryptAllStringFields(obj, keys, state) {
+  return decryptObjectFields(obj, null, keys, state);
 }
 
 // ── Search toggle buttons ─────────────────────────────────────────────────────
@@ -1909,9 +2295,11 @@ function decryptAllStringFields(obj, keys) {
 function setupSearchToggleButtons() {
   function applyToggle(btn, getter, setter) {
     btn.classList.toggle("is-active", getter());
+    btn.setAttribute("aria-pressed", String(getter()));
     btn.addEventListener("click", () => {
       setter(!getter());
       btn.classList.toggle("is-active", getter());
+      btn.setAttribute("aria-pressed", String(getter()));
       triggerSearchRerender();
     });
   }
@@ -1919,42 +2307,52 @@ function setupSearchToggleButtons() {
   applyToggle(
     searchCaseSensitiveBtn,
     () => searchCaseSensitive,
-    (v) => { searchCaseSensitive = v; },
+    (v) => {
+      searchCaseSensitive = v;
+    },
   );
 
   applyToggle(
     searchWholeWordBtn,
     () => searchWholeWord,
-    (v) => { searchWholeWord = v; },
+    (v) => {
+      searchWholeWord = v;
+    },
   );
 
   applyToggle(
     searchRegexBtn,
     () => searchUseRegex,
-    (v) => { searchUseRegex = v; },
+    (v) => {
+      searchUseRegex = v;
+    },
   );
 
   // Alt+C / Alt+W / Alt+R shortcuts (matches VSCode)
-  document.addEventListener("keydown", (event) => {
-    if (!event.altKey) return;
-    const key = event.key.toLowerCase();
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (!event.altKey) return;
+      const key = event.key.toLowerCase();
 
-    if (key === "c") {
-      event.preventDefault();
-      searchCaseSensitiveBtn.click();
-    } else if (key === "w") {
-      event.preventDefault();
-      searchWholeWordBtn.click();
-    } else if (key === "r") {
-      event.preventDefault();
-      searchRegexBtn.click();
-    }
-  }, true);
+      if (key === "c") {
+        event.preventDefault();
+        searchCaseSensitiveBtn.click();
+      } else if (key === "w") {
+        event.preventDefault();
+        searchWholeWordBtn.click();
+      } else if (key === "r") {
+        event.preventDefault();
+        searchRegexBtn.click();
+      }
+    },
+    true,
+  );
 }
 
 function triggerSearchRerender() {
   currentMatchIndex = 0;
-  applyRequestFilter();
+  applyRequestFilter(true);
   rerenderActiveView();
 }
 
@@ -1963,12 +2361,27 @@ function triggerSearchRerender() {
 function setupTabs() {
   tabResponseBtn.addEventListener("click", () => switchTab("response"));
   tabRequestBtn.addEventListener("click", () => switchTab("request"));
+  // 标签通过方向键、Home 与 End 切换，保持焦点与当前面板一致。
+  document.querySelector(".viewer-tab-list").addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const nextTab = event.key === "Home" ? "response"
+      : event.key === "End" ? "request"
+        : activeTab === "response" ? "request" : "response";
+    switchTab(nextTab);
+    (nextTab === "response" ? tabResponseBtn : tabRequestBtn).focus();
+  });
 }
 
 function switchTab(tab) {
   activeTab = tab;
   tabResponseBtn.classList.toggle("is-active", tab === "response");
   tabRequestBtn.classList.toggle("is-active", tab === "request");
+  // 激活标签进入 Tab 顺序，未激活标签由方向键访问。
+  tabResponseBtn.setAttribute("aria-selected", String(tab === "response"));
+  tabRequestBtn.setAttribute("aria-selected", String(tab === "request"));
+  tabResponseBtn.tabIndex = tab === "response" ? 0 : -1;
+  tabRequestBtn.tabIndex = tab === "request" ? 0 : -1;
   jsonViewerEl.classList.toggle("hidden", tab !== "response");
   requestViewerEl.classList.toggle("hidden", tab !== "request");
 
@@ -1999,11 +2412,14 @@ function renderRequestViewer(request) {
   const body = request.requestBody || "";
   if (body) {
     const payloadSection = section("Payload");
-    let parsed = null;
-    try { parsed = JSON.parse(body); } catch {}
+    let processed;
+    let isJson = false;
+    try {
+      processed = getProcessedRequestData(request);
+      isJson = true;
+    } catch {}
 
-    if (parsed) {
-      const processed = tryDecryptPayload(parsed);
+    if (isJson) {
       const treeWrap = document.createElement("div");
       treeWrap.className = "req-payload-tree";
 
@@ -2039,7 +2455,7 @@ function renderRequestViewer(request) {
   const generalRows = [
     ["Request URL", request.url],
     ["Request Method", request.method],
-    ["Status Code", `${request.status} ${request.statusText}`],
+    ["Status Code", request.canceled ? `cancel ${request.error || ""}` : `${request.status} ${request.statusText}`],
   ];
   generalRows.forEach(([k, v]) => general.appendChild(makeKVRow(k, v)));
   requestViewerEl.appendChild(general);

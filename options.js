@@ -375,6 +375,212 @@ dkAlgorithmEl.addEventListener("change", updateDecryptKeyInput);
 renderDecryptKeyList();
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// 手动解密（encryptData + encryptKey）
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const manualEncryptDataEl = document.getElementById("manualEncryptData");
+const manualEncryptKeyEl = document.getElementById("manualEncryptKey");
+const manualPrivateKeyEl = document.getElementById("manualPrivateKey");
+const manualDecryptBtn = document.getElementById("manualDecryptBtn");
+const manualClearBtn = document.getElementById("manualClearBtn");
+const manualDecryptResultEl = document.getElementById("manualDecryptResult");
+
+// 解密依赖体积较大，只在第一次手动解密时加载
+const DECRYPT_SCRIPT_FILES = ["lib/crypto-js.js", "lib/jsencrypt.js", "decrypt.js"];
+let decryptScriptsPromise = null;
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.addEventListener("load", () => resolve(), { once: true });
+    script.addEventListener(
+      "error",
+      () => {
+        script.remove();
+        reject(new Error(`加载 ${src} 失败`));
+      },
+      { once: true },
+    );
+    document.head.appendChild(script);
+  });
+}
+
+function ensureDecryptScriptsLoaded() {
+  if (typeof DECRYPTOR !== "undefined") return Promise.resolve();
+  if (!decryptScriptsPromise) {
+    decryptScriptsPromise = DECRYPT_SCRIPT_FILES.reduce(
+      (chain, file) => chain.then(() => loadScriptOnce(file)),
+      Promise.resolve(),
+    ).catch((error) => {
+      // 加载失败后允许下次点击重试
+      decryptScriptsPromise = null;
+      throw error;
+    });
+  }
+  return decryptScriptsPromise;
+}
+
+// 粘贴内容常带换行或缩进，Base64 解析前先去掉所有空白
+function stripWhitespace(value) {
+  return String(value ?? "").replace(/\s+/g, "");
+}
+
+// 手动输入的私钥优先，其次按顺序尝试已保存的 RSA + AES 私钥配置
+function getManualPrivateKeys() {
+  const keys = [];
+  const typedKey = manualPrivateKeyEl.value.trim();
+  if (typedKey) keys.push({ source: "手动输入的私钥", key: typedKey });
+
+  for (const config of getDecryptKeys()) {
+    if (config.algorithm !== "HYBRID_RSA_AES" || !config.key) continue;
+    keys.push({
+      source: config.name ? `已保存配置「${config.name}」` : "已保存配置",
+      key: config.key,
+    });
+  }
+
+  return keys;
+}
+
+function formatPlaintext(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") {
+      return JSON.stringify(parsed, null, 2);
+    }
+  } catch {}
+  return text;
+}
+
+function appendResultBlock(label, text) {
+  const labelEl = document.createElement("div");
+  labelEl.className = "manual-decrypt-label";
+  labelEl.textContent = label;
+
+  const pre = document.createElement("pre");
+  pre.className = "manual-decrypt-pre";
+  pre.textContent = text;
+
+  manualDecryptResultEl.append(labelEl, pre);
+}
+
+function renderManualResult({ aesKey, plaintext, source }) {
+  manualDecryptResultEl.replaceChildren();
+  manualDecryptResultEl.classList.remove("hidden", "is-error");
+
+  const status = document.createElement("div");
+  status.className = "manual-decrypt-status";
+  status.textContent = `解密成功 · 私钥来源：${source}`;
+  manualDecryptResultEl.appendChild(status);
+
+  appendResultBlock("本次 AES 密钥", aesKey);
+  appendResultBlock("解密明文", plaintext);
+
+  const actions = document.createElement("div");
+  actions.className = "manual-decrypt-actions";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.className = "icon-button";
+  copyBtn.textContent = "复制明文";
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(plaintext);
+      showToast("已复制明文");
+    } catch {
+      showToast("复制失败");
+    }
+  });
+
+  actions.appendChild(copyBtn);
+  manualDecryptResultEl.appendChild(actions);
+}
+
+function showManualError(message) {
+  manualDecryptResultEl.replaceChildren();
+  manualDecryptResultEl.classList.remove("hidden");
+  manualDecryptResultEl.classList.add("is-error");
+
+  const status = document.createElement("div");
+  status.className = "manual-decrypt-status";
+  status.textContent = message;
+  manualDecryptResultEl.appendChild(status);
+}
+
+async function handleManualDecrypt() {
+  const encryptData = stripWhitespace(manualEncryptDataEl.value);
+  const encryptKey = stripWhitespace(manualEncryptKeyEl.value);
+
+  if (!encryptData) {
+    showToast("请粘贴 encryptData");
+    manualEncryptDataEl.focus();
+    return;
+  }
+  if (!encryptKey) {
+    showToast("请粘贴 encryptKey");
+    manualEncryptKeyEl.focus();
+    return;
+  }
+
+  const candidates = getManualPrivateKeys();
+  if (candidates.length === 0) {
+    showManualError(
+      "没有可用的 RSA 私钥：请粘贴私钥，或在「备用密钥解密」里保存一条 RSA + AES 私钥配置。",
+    );
+    return;
+  }
+
+  manualDecryptBtn.disabled = true;
+  try {
+    await ensureDecryptScriptsLoaded();
+  } catch {
+    showManualError("解密依赖加载失败，请重新打开设置页后重试。");
+    return;
+  } finally {
+    manualDecryptBtn.disabled = false;
+  }
+
+  for (const candidate of candidates) {
+    const result = DECRYPTOR.decryptHybrid(encryptData, encryptKey, candidate.key);
+    if (!result?.decrypted) continue;
+
+    renderManualResult({
+      aesKey: result.aesKey,
+      plaintext: formatPlaintext(result.decrypted),
+      source: candidate.source,
+    });
+    return;
+  }
+
+  showManualError(
+    "解密失败：请确认 encryptData / encryptKey 粘贴完整，且私钥与 encryptKey 匹配。",
+  );
+}
+
+function clearManualDecrypt() {
+  manualEncryptDataEl.value = "";
+  manualEncryptKeyEl.value = "";
+  manualPrivateKeyEl.value = "";
+  manualDecryptResultEl.replaceChildren();
+  manualDecryptResultEl.classList.add("hidden");
+  manualDecryptResultEl.classList.remove("is-error");
+  manualEncryptDataEl.focus();
+}
+
+manualDecryptBtn.addEventListener("click", () => void handleManualDecrypt());
+manualClearBtn.addEventListener("click", clearManualDecrypt);
+
+// Ctrl / Cmd + Enter 直接解密，省去移动鼠标
+[manualEncryptDataEl, manualEncryptKeyEl, manualPrivateKeyEl].forEach((el) => {
+  el.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void handleManualDecrypt();
+    }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // Export / Import settings
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -394,6 +600,8 @@ function buildExportPayload() {
       swaggerConfigs: getSwaggerConfigs(),
       jumpEnabled:
         localStorage.getItem(CONFIG.STORAGE_KEYS.JUMP_ENABLED) !== "false",
+      keepLog:
+        localStorage.getItem(CONFIG.STORAGE_KEYS.KEEP_LOG) === "true",
       decryptEnabled:
         localStorage.getItem(CONFIG.STORAGE_KEYS.DECRYPT_ENABLED) === "true",
       decryptField:
@@ -408,7 +616,8 @@ function exportSettings() {
 
   if (
     payload.settings.swaggerConfigs.length === 0 &&
-    payload.settings.decryptConfigs.length === 0
+    payload.settings.decryptConfigs.length === 0 &&
+    localStorage.getItem(CONFIG.STORAGE_KEYS.KEEP_LOG) === null
   ) {
     showToast("暂无配置可导出");
     return;
@@ -507,6 +716,11 @@ function importSettings(payload, { silent = false } = {}) {
 
   const settings = payload.settings;
 
+  // 仅接受布尔值；旧文件缺少此字段时保留当前开关。
+  if (typeof settings.keepLog === "boolean") {
+    localStorage.setItem(CONFIG.STORAGE_KEYS.KEEP_LOG, String(settings.keepLog));
+  }
+
   const swaggerIncoming = (
     Array.isArray(settings.swaggerConfigs) ? settings.swaggerConfigs : []
   )
@@ -603,7 +817,8 @@ exportSettingsBtn.addEventListener("click", async () => {
 
   if (
     payload.settings.swaggerConfigs.length === 0 &&
-    payload.settings.decryptConfigs.length === 0
+    payload.settings.decryptConfigs.length === 0 &&
+    localStorage.getItem(CONFIG.STORAGE_KEYS.KEEP_LOG) === null
   ) {
     showToast("暂无配置可导出");
     return;
@@ -713,8 +928,14 @@ let settingsFilePermission = "prompt";
 let settingsFileSyncTimer = 0;
 
 function hasAnySettings() {
-  return getSwaggerConfigs().length > 0 || getDecryptKeys().length > 0;
+  return getSwaggerConfigs().length > 0 || getDecryptKeys().length > 0 ||
+    localStorage.getItem(CONFIG.STORAGE_KEYS.KEEP_LOG) !== null;
 }
+
+// 设置页打开且文件已授权时，将面板修改的开关同步到绑定 JSON。
+window.addEventListener("storage", (event) => {
+  if (event.key === CONFIG.STORAGE_KEYS.KEEP_LOG) markSettingsChanged();
+});
 
 // 任何配置写入后调用：把最新配置刷回绑定的文件（合并写，延迟防抖）
 function markSettingsChanged() {
